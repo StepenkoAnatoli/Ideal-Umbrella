@@ -1,0 +1,9 @@
+[project]
+name = "grok-umbrella"
+version = "0.1.0"
+description = "Local context and token usage hygiene for Grok Build"
+requires-python = ">=3.11"
+license = "MIT"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

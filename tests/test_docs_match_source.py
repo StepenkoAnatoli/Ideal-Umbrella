@@ -254,3 +254,28 @@ def test_gpt_budget_drift_is_caught():
     assert gpt_budget_drift(readme, installer.replace("= 5000", "= 7000"))
     assert gpt_budget_drift(readme.replace("```toml", "```text"), installer)
     assert gpt_budget_drift(readme, "")
+
+
+def grok_budget_drift(markdown, installer):
+    """The documented Grok Build TOML budget example matches the separate installer."""
+    snippet = re.search(r"```toml\n(.*?)```", markdown, re.S)
+    if not snippet:
+        return "missing Grok TOML example"
+    pattern = r"(output_byte_limit|max_output_bytes) = (\d+)"
+    expected = dict(re.findall(pattern, installer))
+    actual = dict(re.findall(pattern, snippet.group(1)))
+    if set(expected) != {"output_byte_limit", "max_output_bytes"}:
+        return "installer no longer has the expected budget literals"
+    return None if actual == expected else "Grok README budget differs from installer"
+
+
+def test_grok_documented_budgets_match_installer():
+    assert grok_budget_drift(read("grok/README.md"), read("grok/grok_umbrella/install.py")) is None
+
+
+def test_grok_budget_drift_is_caught():
+    readme, installer = read("grok/README.md"), read("grok/grok_umbrella/install.py")
+    assert grok_budget_drift(readme.replace("output_byte_limit = 12000", "output_byte_limit = 30000"), installer)
+    assert grok_budget_drift(readme, installer.replace("max_output_bytes = 12000", "max_output_bytes = 20000"))
+    assert grok_budget_drift(readme.replace("```toml", "```text"), installer)
+    assert grok_budget_drift(readme, "")
