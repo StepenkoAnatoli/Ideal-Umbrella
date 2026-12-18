@@ -1,4 +1,5 @@
-"""Where does the context go? Tool results by tool, Bash result sizes, and repeated Bash commands.
+"""Where does the context go? Tool results by tool, Bash result sizes, repeated Bash commands,
+and unchanged re-reads.
 
 Usage:
   python -I scripts/top_waste.py TRANSCRIPT_DIR [COUNT]
@@ -9,8 +10,13 @@ means the shell tools, Bash and PowerShell. A command is shown cut to 60 charact
 toolresult_share.py counts the same results for single files; its parsing runs at import, so
 this script keeps its own small copy of the size rule (text counts its characters, an image
 nothing, other blocks their JSON length).
+
+An unchanged re-read is a Read result equal to the result of an earlier Read with the same
+arguments (file_path, offset, limit, pages) in the same transcript file, with no compaction
+between them: the copy Claude already had. hooks/reread_guard.py denies these.
 """
 import collections
+import hashlib
 import json
 import os
 import sys
@@ -48,6 +54,17 @@ def result_size(content):
     return len(json.dumps(content)) if content is not None else 0
 
 
+def read_key(name, tool_input):
+    """The arguments that decide what a Read returns, as a string; None for another tool."""
+    if name != "Read" or not isinstance(tool_input, dict) or not isinstance(tool_input.get("file_path"), str):
+        return None
+    return json.dumps([tool_input.get(k) for k in ("file_path", "offset", "limit", "pages")])
+
+
+def fingerprint(content):
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def tool_label(name):
     if not isinstance(name, str) or not name:
         return "?"
@@ -60,9 +77,12 @@ def analyse(files):
     buckets = {name: [0, 0] for name, _ in BUCKETS}
     buckets[LAST_BUCKET] = [0, 0]
     repeats = {}
+    rereads = [0, 0]                      # unchanged re-reads: results, characters
     seen = set()
     for path in files:
         pending = {}                      # tool_use id -> (label, command) within this file
+        pending_reads = {}                # tool_use id -> Read arguments within this file
+        last_read = {}                    # Read arguments -> fingerprint of the last result
         with open(path, encoding="utf-8-sig", errors="ignore") as f:
             for line in f:
                 event = ub.parse_line(line)
@@ -73,6 +93,8 @@ def analyse(files):
                     if uuid in seen:
                         continue
                     seen.add(uuid)
+                if event.get("subtype") == "compact_boundary":
+                    last_read.clear()     # a compaction drops the earlier results
                 message = event.get("message")
                 content = message.get("content") if isinstance(message, dict) else None
                 for block in content if isinstance(content, list) else []:
@@ -83,12 +105,22 @@ def analyse(files):
                         command = command.get("command") if isinstance(command, dict) else None
                         pending[block["id"]] = (tool_label(block.get("name")),
                                                 command if isinstance(command, str) else None)
+                        key = read_key(block.get("name"), block.get("input"))
+                        if key is not None:
+                            pending_reads[block["id"]] = key
                     elif block.get("type") == "tool_result":
                         tool_id = block.get("tool_use_id")
                         label, command = pending.get(tool_id if isinstance(tool_id, str) else None, ("?", None))
                         n = result_size(block.get("content"))
                         by_tool[label] += n
                         calls[label] += 1
+                        key = pending_reads.get(tool_id) if isinstance(tool_id, str) else None
+                        if key is not None and not block.get("is_error"):
+                            mark = fingerprint(block.get("content"))
+                            if last_read.get(key) == mark:
+                                rereads[0] += 1
+                                rereads[1] += n
+                            last_read[key] = mark
                         if label in SHELL_TOOLS:
                             row = buckets[size_bucket(n)]
                             row[0] += 1
@@ -99,7 +131,8 @@ def analyse(files):
                                 repeats[key] = (count + 1, chars + n)
     ranked = sorted(((k, c, ch) for k, (c, ch) in repeats.items() if c > 1), key=lambda r: -r[2])[:TOP]
     return {"by_tool": by_tool, "calls": calls,
-            "bash_buckets": {k: tuple(v) for k, v in buckets.items()}, "repeats": ranked}
+            "bash_buckets": {k: tuple(v) for k, v in buckets.items()}, "repeats": ranked,
+            "rereads": tuple(rereads)}
 
 
 def print_report(data, files):
@@ -118,6 +151,10 @@ def print_report(data, files):
         print(f"  {n:>5}x {chars:>11,} chars  {command[:60]}")
     if not data["repeats"]:
         print("  none repeated")
+    n, chars = data["rereads"]
+    read_total = data["by_tool"].get("Read", 0)
+    print(f"unchanged re-reads (same Read arguments, same result, no compaction between): "
+          f"{n:,} results, {chars:,} characters, {chars / read_total if read_total else 0:.0%} of Read characters")
 
 
 def main(argv=None):
