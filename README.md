@@ -134,6 +134,28 @@ Call get_usage and list every context category with its tokens.
 
 Expected: context categories include `cache_read`, `cache_creation`, `input`, `output` with totals reflecting the 250k compact window and reduced skill listing.
 
+## Retry guard (opt-in)
+
+`config/CLAUDE.md` asks Claude to stop after 3 failed attempts at one fix, but a rule is advice the model can skip. `hooks/retry_guard.py` makes it hold for shell commands: when exactly the same command has failed 3 times in a row with nothing changed in between, the next run is denied once, with a reason asking Claude to say what fails or to change something first. Each retry costs a full read of the context, so a stuck loop is one of the quickest ways to spend tokens for nothing.
+
+A run that worked, any other shell command, a file edit, a compaction or any other tool ends the streak; `Read`, `Grep`, `Glob`, `LS` and `TodoWrite` do not, since they change nothing. When Claude asks again right after a deny, the call goes through, so a command that really must repeat (waiting for a server) is never stuck. Subagents are counted on their own.
+
+It is not part of `config/install.py`. To turn it on, print the hook entry and merge it into `~/.claude/settings.json` (or a project's `.claude/settings.json`):
+
+```bash
+python -I hooks/retry_guard.py --print-config
+```
+
+`IDEAL_UMBRELLA_RETRY_LIMIT` sets the number of failures (default 3) and `IDEAL_UMBRELLA_RETRY_GUARD=off` turns it off. It keeps no state, starts no process and opens no network connection: it reads the event on stdin and the last 4 MB of the transcript, and writes only an error log, `~/.claude/ballast/retry_guard.log`. Any error lets the call through.
+
+To see whether it would help you, count the calls it would have asked about in your own transcripts (read-only):
+
+```bash
+python -I scripts/retry_count.py            # ~/.claude/projects; or name folders, and --limit N
+```
+
+It prints the number of transcripts and Bash calls, how many were retries after 3 or more failures in a row, and the commands retried most. No number is given here: it has not been run on real transcripts yet. The idea of watching for an agent stuck in a loop comes from gstack's runaway-stopper (MIT); no code was copied.
+
 ## Savings line
 
 The hook prints one line to you on every prompt, as a `systemMessage` that Claude Code shows and never sends to the model:
