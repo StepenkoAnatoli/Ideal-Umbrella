@@ -1,6 +1,6 @@
 """Count shell commands that were run again after failing several times in a row.
 
-Usage: python -I scripts/retry_count.py [FOLDER ...] [--limit N] [--show-commands]
+Usage: python -I scripts/retry_count.py [FOLDER ...] [--limit N] [--show-commands | --hash-only]
 
 Reads every transcript (*.jsonl) under each FOLDER (default: the `projects` folder in
 ~/.claude, or in CLAUDE_CONFIG_DIR) and replays `hooks/retry_guard.py`'s rule on it: a Bash
@@ -11,8 +11,10 @@ written before it, with the same read window and call limit as the hook; each su
 lines are replayed on their own.
 
 The commands retried most are listed by a short hash and the name of the program they run,
-never by their text, since a command can hold a password or a token. --show-commands adds
-the text with likely secrets masked; masking is best effort, so read it before you share it.
+never by their text, since a command can hold a password or a token. --hash-only leaves the
+program name out too, for a report you pass on. --show-commands adds the text with likely
+secrets masked; masking is best effort and is not a way to clean a transcript, so keep that
+output to yourself.
 
 Read-only: it changes nothing. A folder that is missing or holds no transcript, or a
 transcript or folder it cannot read, is named on stderr and the exit status is 1.
@@ -49,15 +51,18 @@ def transcripts(folder, problems):
 
 def replay(guard, lines, limit):
     """(bash calls, Counter of command -> retries past the limit) for one transcript, given as
-    raw lines in order. Each Bash call is judged the way the hook would judge it when Claude
-    asks for it: on the calls and results written before it (an earlier block of the same
-    message included), within the hook's read window (guard.TAIL_BYTES before the call's
-    line) and its last guard.MAX_CALLS calls. Memory and time grow with the transcript's
-    length, not its square."""
+    raw lines in order. Each Bash call is judged the way the hook judges it when Claude asks
+    for it, with the message that holds the call already written: on that whole message
+    (calls beside it in the same batch are pending) and the lines before it, never on a later
+    line, within the hook's read window (guard.TAIL_BYTES back from the end of that message)
+    and its last guard.MAX_CALLS calls, finding the call by its tool_use id. If Claude Code
+    ran the hook before writing the message, the hook would see fewer pending calls and could
+    deny more, never less, so this count is a lower bound. Memory and time grow with the
+    transcript's length, not its square."""
     streams = {}
     bash, retries, offset = 0, Counter(), 0
     for raw in lines:
-        at, offset = offset, offset + len(raw)
+        offset += len(raw)
         entry = guard.parse(raw)
         if entry is None:
             continue
@@ -67,40 +72,18 @@ def replay(guard, lines, limit):
         agent = entry.get("agentId")
         if isinstance(agent, str) and agent:
             owners.append(agent)
-        if not owners:
-            continue
-        since = at - guard.TAIL_BYTES if at > guard.TAIL_BYTES else None
+        since = offset - guard.TAIL_BYTES if offset > guard.TAIL_BYTES else None
         for owner in owners:
             stream = streams.setdefault(owner, guard.Stream())
-            for part in pieces(entry):
-                key = bash_key(guard, part)
-                if key is not None:
-                    bash += 1
-                    count, valve = guard.failed_streak(stream.calls, key, since=since, limit=limit)
-                    if not valve and count >= limit:
-                        retries[key] += 1
-                stream.feed(part, at)
+            for call in stream.feed(entry, offset - len(raw)):
+                if call["name"] != "Bash" or call["key"] is None:
+                    continue
+                bash += 1
+                count, valve = guard.failed_streak(stream.calls, call["key"], current=call["id"],
+                                                   since=since, limit=limit)
+                if not valve and count >= limit:
+                    retries[call["key"]] += 1
     return bash, retries
-
-
-def pieces(entry):
-    """The entry split into one entry per content block, so a call is judged before the
-    blocks after it in the same message; an entry without blocks stays whole."""
-    message = entry.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
-    if not isinstance(content, list):
-        return [entry]
-    return [{"message": {"content": [block]}} for block in content]
-
-
-def bash_key(guard, part):
-    """The command of the Bash call a one-block entry starts, or None."""
-    message = part.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
-    block = content[0] if isinstance(content, list) and content else None
-    if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") == "Bash":
-        return guard.command_key(block.get("input"))
-    return None
 
 
 def read_lines(path):
@@ -114,9 +97,12 @@ def count_file(guard, path, limit):
     return replay(guard, read_lines(path), limit)
 
 
-def command_id(command):
-    """A short, stable name for a command that shows nothing of its text but the program."""
+def command_id(command, hash_only=False):
+    """A short, stable name for a command that shows nothing of its text but the program
+    (nothing at all with hash_only)."""
     digest = hashlib.sha256(command.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+    if hash_only:
+        return digest
     words = command.split()
     program = os.path.basename(words[0].strip("'\"")) if words else ""
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9._+-]{0,29}", program) or "=" in words[0]:
@@ -153,7 +139,7 @@ def main(argv=None):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     argv = sys.argv[1:] if argv is None else argv
-    limit, folders, show = None, [], False
+    limit, folders, show, hash_only = None, [], False, False
     args = iter(argv)
     for arg in args:
         if arg == "--limit":
@@ -164,11 +150,16 @@ def main(argv=None):
             limit = int(value)
         elif arg == "--show-commands":
             show = True
+        elif arg == "--hash-only":
+            hash_only = True
         elif arg in ("-h", "--help"):
             print(__doc__.strip())
             return 0
         else:
             folders.append(arg)
+    if show and hash_only:
+        print("error: --show-commands and --hash-only go against each other", file=sys.stderr)
+        return 2
     guard = load_guard()
     if limit is None:
         limit = guard.DEFAULT_LIMIT
@@ -196,7 +187,7 @@ def main(argv=None):
           f"retries after {limit}+ failures in a row: {sum(commands.values())}")
     for command, n in commands.most_common(10):
         text = f"  {redact(command)}" if show else ""
-        print(f"  {n:5d}  {command_id(command)}{text}")
+        print(f"  {n:5d}  {command_id(command, hash_only)}{text}")
     for problem in problems:
         print(f"error: {problem}", file=sys.stderr)
     return 1 if problems else 0

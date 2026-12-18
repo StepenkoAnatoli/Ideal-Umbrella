@@ -39,6 +39,17 @@ class Transcript:
             self.result(tid, error, result)
         return tid
 
+    def batch(self, *calls):
+        """One assistant message holding several tool calls (name, input), none answered yet;
+        returns their tool_use ids."""
+        ids, blocks = [], []
+        for name, tool_input in calls:
+            self.n += 1
+            ids.append(f"toolu_{self.n}")
+            blocks.append({"type": "tool_use", "id": ids[-1], "name": name, "input": tool_input})
+        self._write({"type": "assistant", "message": {"content": blocks}})
+        return ids
+
     def result(self, tid, error=None, result="out"):
         block = {"type": "tool_result", "tool_use_id": tid, "content": result}
         if error is not None:
@@ -371,19 +382,22 @@ def random_transcript(t, rng):
     for _ in range(rng.randrange(60, 160)):
         who = sub if rng.random() < 0.2 else t
         roll = rng.random()
+        ids = []
         if roll < 0.55:
-            tid = who.call("Bash", {"command": rng.choice(["make"] * 6 + ["pytest -q", "ls"])},
-                           result=None)
+            ids = [who.call("Bash", {"command": rng.choice(["make"] * 6 + ["pytest -q", "ls"])},
+                            result=None)]
         elif roll < 0.68:
-            tid = who.call(rng.choice(["Read", "Read", "Grep", "Edit", "WebFetch"]), {"x": 1},
-                           result=None)
-        elif roll < 0.73:
+            ids = [who.call(rng.choice(["Read", "Read", "Grep", "Edit", "WebFetch"]), {"x": 1},
+                            result=None)]
+        elif roll < 0.76:
+            # a batch: several calls in one message
+            ids = who.batch(*[rng.choice([("Bash", {"command": "make"}), ("Read", {"x": 1}),
+                                          ("Edit", {"x": 1}), ("Bash", {"command": "ls"})])
+                              for _ in range(rng.randrange(2, 4))])
+        elif roll < 0.79:
             who.compact()
             continue
-        else:
-            tid = None
-        if tid:
-            open_calls.append((who, tid))
+        open_calls.extend((who, tid) for tid in ids)
         while open_calls and rng.random() < 0.85:
             owner, done = open_calls.pop(rng.randrange(len(open_calls)) if rng.random() < 0.2 else 0)
             fail = rng.random() < 0.85
@@ -408,12 +422,16 @@ def test_replay_gives_the_hooks_answer_at_every_call(guard, counter, tmp_path, m
     for i, raw in enumerate(lines):
         entry = json.loads(raw)
         blocks = entry.get("message", {}).get("content")
-        if not (isinstance(blocks, list) and blocks and blocks[0].get("name") == "Bash"):
+        if not isinstance(blocks, list):
             continue
-        prefix.write_bytes(b"".join(lines[:i]))
+        # The hook runs with the call's message written, and knows the call by its id.
+        prefix.write_bytes(b"".join(lines[:i + 1]))
         p = Transcript.__new__(Transcript)
         p.path = prefix
-        denied += not ask(guard, p, blocks[0]["input"]["command"], agent=entry.get("agentId"))
+        for block in blocks:
+            if block.get("type") == "tool_use" and block.get("name") == "Bash":
+                denied += not ask(guard, p, block["input"]["command"], agent=entry.get("agentId"),
+                                  tool_use_id=block["id"])
     assert sum(counter.replay(guard, lines, 3)[1].values()) == denied
 
 
@@ -475,3 +493,46 @@ def test_replay_skips_damaged_lines(guard, counter, t):
             f.write('not json\n{"message": "text"}\n{"message": {"content": []}}\n[1]\n'
                     '{"message": {"content": [1, {"type": "tool_use"}]}}\n')
     assert counter.replay(guard, lines_of(t.path), 3) == (4, {"make": 1})
+
+
+# Review round 2 on PR #47
+
+def test_without_an_id_one_pending_copy_is_the_call_two_are_not_sure(guard, t):
+    for _ in range(3):
+        t.bash("make")
+    t.call("Bash", {"command": "make"}, result=None)
+    assert not ask(guard, t, "make")            # the one pending run is the call itself
+    t.call("Bash", {"command": "make"}, result=None)
+    assert ask(guard, t, "make")                # two: the other may already change things
+
+
+def test_a_batch_with_an_edit_beside_the_command_is_let_through(guard, counter, t):
+    for _ in range(3):
+        t.bash("make")
+    bash_id, edit_id = t.batch(("Bash", {"command": "make"}), ("Edit", {"file_path": "/x"}))
+    assert ask(guard, t, "make", tool_use_id=bash_id)
+    assert counter.replay(guard, lines_of(t.path), 3) == (4, {})
+    t.result(bash_id, True, "Exit code 1")
+    t.result(edit_id, None, "ok")
+    first = t.batch(("Edit", {"file_path": "/x"}), ("Bash", {"command": "make"}))[1]
+    assert ask(guard, t, "make", tool_use_id=first)
+    assert counter.replay(guard, lines_of(t.path), 3) == (5, {})
+
+
+def test_a_batch_of_reads_beside_the_command_is_not(guard, counter, t):
+    for _ in range(3):
+        t.bash("make")
+    bash_id = t.batch(("Read", {"file_path": "/x"}), ("Bash", {"command": "make"}))[1]
+    assert not ask(guard, t, "make", tool_use_id=bash_id)
+    assert counter.replay(guard, lines_of(t.path), 3) == (4, {"make": 1})
+
+
+def test_hash_only_leaves_the_program_out(tmp_path):
+    project = tmp_path / "p"
+    project.mkdir()
+    t = Transcript(project / "a.jsonl")
+    for _ in range(4):
+        t.bash("deploy-secret-host.sh now")
+    out = count(str(project), "--hash-only").stdout
+    assert "deploy" not in out and "    1  " in out
+    assert count(str(project), "--hash-only", "--show-commands").returncode == 2

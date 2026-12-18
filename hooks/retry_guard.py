@@ -237,11 +237,12 @@ def failed_streak(calls, key, current=None, since=None, limit=None):
     out calls whose line starts at or before that offset (the hook's read window); the walk
     stops once `limit` failures are counted, since more change nothing.
 
-    A call without a result yet is the one being asked about (its id is `current`, or with
-    no id it runs `key`) and is skipped, or a read-only one and is skipped, or else it may
-    already have changed something (an edit running beside the command), so the count stops
-    there and that is no reason to deny."""
-    count = 0
+    A call without a result yet is the one being asked about and is skipped: the one whose
+    id is `current`, or with no id the newest pending run of `key` (a second one could be a
+    copy running beside it, so it stops the count). A pending read-only call is skipped too.
+    Any other pending call may already have changed something (an edit running beside the
+    command), so the count stops there and that is no reason to deny."""
+    count, skipped_self = 0, False
     for call in reversed(calls):
         if since is not None and call["offset"] <= since:
             break
@@ -249,7 +250,8 @@ def failed_streak(calls, key, current=None, since=None, limit=None):
         if not call["done"]:
             if current is not None and call["id"] == current:
                 continue
-            if current is None and name == "Bash" and call["key"] == key:
+            if current is None and not skipped_self and name == "Bash" and call["key"] == key:
+                skipped_self = True
                 continue
             if name in READ_ONLY_TOOLS:
                 continue
