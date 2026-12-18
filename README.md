@@ -138,7 +138,7 @@ Expected: context categories include `cache_read`, `cache_creation`, `input`, `o
 
 `config/CLAUDE.md` asks Claude to stop after 3 failed attempts at one fix, but a rule is advice the model can skip. `hooks/retry_guard.py` makes it hold for shell commands: when exactly the same command has failed 3 times in a row with nothing changed in between, the next run is denied once, with a reason asking Claude to say what fails or to change something first. Each retry costs a full read of the context, so a stuck loop is one of the quickest ways to spend tokens for nothing.
 
-A run that worked, any other shell command, a file edit, a compaction or any other tool ends the streak; `Read`, `Grep`, `Glob`, `LS` and `TodoWrite` do not, since they change nothing. When Claude asks again right after a deny, the call goes through, so a command that really must repeat (waiting for a server) is never stuck. Subagents are counted on their own.
+A run that worked, any other shell command, a file edit, a compaction or any other tool ends the streak; `Read`, `Grep`, `Glob`, `LS` and `TodoWrite` do not, since they change nothing, and neither does a command another Ideal-Umbrella guard denied, since it never ran. A call still running beside the command (an edit in the same batch) also ends it, because it may already have changed something. Only the newest 200 tool calls are looked at. When Claude asks again right after a deny, the call goes through, so a command that really must repeat (waiting for a server) is never stuck. Subagents are counted on their own.
 
 It is not part of `config/install.py`. To turn it on, print the hook entry and merge it into `~/.claude/settings.json` (or a project's `.claude/settings.json`):
 
@@ -154,7 +154,7 @@ To see whether it would help you, count the calls it would have asked about in y
 python -I scripts/retry_count.py            # ~/.claude/projects; or name folders, and --limit N
 ```
 
-It prints the number of transcripts and Bash calls, how many were retries after 3 or more failures in a row, and the commands retried most. No number is given here: it has not been run on real transcripts yet. The idea of watching for an agent stuck in a loop comes from gstack's runaway-stopper (MIT); no code was copied.
+It replays each transcript line by line, so a call is judged only on the results written before it, with the hook's read window and call limit, and reads one line at a time. It prints the number of transcripts and Bash calls, how many the guard would have denied, and the commands retried most, by a short hash and the program name only, because a command can hold a password or a token. `--show-commands` adds the command text with likely secrets masked; the masking is best effort, so read it before you share it. No number is given here: it has not been run on real transcripts yet. The idea of watching for an agent stuck in a loop comes from gstack's runaway-stopper (MIT); no code was copied.
 
 ## Savings line
 

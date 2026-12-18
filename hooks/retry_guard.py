@@ -6,14 +6,19 @@ whole context once more. `config/CLAUDE.md` already says to stop after 3 failed 
 rule is advice the model can skip, a denied call is not.
 
 Before a Bash call the hook reads the end of the session transcript (TAIL_BYTES) and walks
-back from the newest tool call. It counts the earlier runs of exactly the same command that
+back from the newest tool call, skipping the call being asked about (by the event's
+tool_use_id when it has one). It counts the earlier runs of exactly the same command that
 failed (their tool result is an error) and stops counting at the first of:
   - a run of the same command that worked;
   - any other Bash command (it may have changed what the command needs);
   - a file change (Edit, Write, MultiEdit, NotebookEdit);
   - any other tool, except the read-only ones (Read, Grep, Glob, LS, TodoWrite), which change
-    nothing the command depends on;
+    nothing the command depends on, and calls another Ideal-Umbrella guard denied (they never
+    ran);
+  - a call that has no result yet and is not the one being asked about (an edit running
+    beside the command may already have changed a file);
   - a compaction.
+Only the newest MAX_CALLS tool calls in the read window are looked at.
 When IDEAL_UMBRELLA_RETRY_LIMIT (default 3) or more failures are counted, it denies the call
 once, with a reason that asks Claude to stop and say what fails, or to change something
 first. The safety valve: when the newest failure in the count is this hook's own deny, the
@@ -40,10 +45,12 @@ Environment:
   IDEAL_UMBRELLA_RETRY_LIMIT   failed runs in a row before the next is denied (default 3)
   IDEAL_UMBRELLA_RETRY_LOG     override the error log path
 """
+import collections
 import datetime
 import io
 import json
 import os
+import re
 import sys
 import traceback
 
@@ -51,6 +58,10 @@ TAIL_BYTES = 4 * 1024 * 1024
 DEFAULT_LIMIT = 3
 LOG_MAX_BYTES = 1024 * 1024
 MARK = "Ideal-Umbrella retry guard"
+# The deny of another Ideal-Umbrella guard (read guard, re-read guard): the command never ran.
+SIBLING_MARK = re.compile(r"Ideal-Umbrella [a-z-]+ guard:")
+# How many of the newest tool calls are looked at; older ones cannot change a deny in practice.
+MAX_CALLS = 200
 # Calls that change nothing; any other call (an edit, another command, a fetch) ends a streak.
 READ_ONLY_TOOLS = {"Read", "Grep", "Glob", "LS", "TodoWrite"}
 
@@ -139,65 +150,119 @@ def _result_text(content):
     return ""
 
 
-def tool_calls(lines, agent=None):
-    """The tool calls of one agent, oldest first, as dicts with name, key (the command for
-    Bash), done (a result was seen), error and denied (the result is this hook's own deny).
-    A compaction drops everything before it. Lines that are not JSON or not the expected
-    shape are skipped."""
-    calls, by_id = [], {}
-    for raw in lines:
-        if not raw.strip():
-            continue
-        try:
-            entry = json.loads(raw)
-        except (ValueError, RecursionError):
-            continue
-        if not isinstance(entry, dict):
-            continue
-        if agent:
-            if entry.get("agentId") != agent:
-                continue
-        elif entry.get("isSidechain"):
-            continue
+def parse(raw):
+    """One transcript line as a dict, or None for a line that is blank, not JSON or not an
+    object (a damaged or hand-edited line)."""
+    if not raw.strip():
+        return None
+    try:
+        entry = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    return entry if isinstance(entry, dict) else None
+
+
+def belongs(entry, agent):
+    """Whether a transcript entry is one of `agent`'s (None: the main chat)."""
+    if agent:
+        return entry.get("agentId") == agent
+    return not entry.get("isSidechain")
+
+
+class Stream:
+    """The recent tool calls of one agent, fed line by line in transcript order. Only the
+    newest MAX_CALLS calls are kept, and a compaction drops everything before it. Each call is
+    a dict with id, name, key (the command for Bash), offset (where its line starts), done (a
+    result was seen), error, denied (the result is this hook's own deny) and sibling (another
+    Ideal-Umbrella guard denied it, so it never ran)."""
+
+    def __init__(self):
+        self.calls = collections.deque(maxlen=MAX_CALLS)
+        self.by_id = {}
+
+    def feed(self, entry, offset=0):
+        """Take one entry; return the tool calls it starts."""
         if entry.get("subtype") == "compact_boundary":
-            calls, by_id = [], {}
-            continue
+            self.calls.clear()
+            self.by_id.clear()
+            return []
         message = entry.get("message")
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, list):
-            continue
+            return []
+        started = []
         for block in content:
             if not isinstance(block, dict):
                 continue
             if block.get("type") == "tool_use" and isinstance(block.get("name"), str):
-                call = {"name": block["name"], "done": False, "error": False, "denied": False,
-                        "key": command_key(block.get("input")) if block["name"] == "Bash" else None}
-                calls.append(call)
-                if isinstance(block.get("id"), str):
-                    by_id[block["id"]] = call
+                started.append(self._start(block, offset))
             elif block.get("type") == "tool_result":
-                call = by_id.get(block.get("tool_use_id"))
+                call = self.by_id.get(block.get("tool_use_id"))
                 if call is not None:
+                    text = _result_text(block.get("content"))
                     call["done"] = True
                     call["error"] = block.get("is_error") is True
-                    call["denied"] = call["error"] and MARK in _result_text(block.get("content"))
-    return calls
+                    call["denied"] = call["error"] and MARK in text
+                    call["sibling"] = (call["error"] and not call["denied"]
+                                       and SIBLING_MARK.search(text) is not None)
+        return started
+
+    def _start(self, block, offset):
+        if len(self.calls) == self.calls.maxlen:
+            self.by_id.pop(self.calls[0]["id"], None)
+        tid = block.get("id") if isinstance(block.get("id"), str) else None
+        call = {"id": tid, "name": block["name"], "offset": offset, "done": False,
+                "error": False, "denied": False, "sibling": False,
+                "key": command_key(block.get("input")) if block["name"] == "Bash" else None}
+        self.calls.append(call)
+        if tid is not None:
+            self.by_id[tid] = call
+        return call
 
 
-def failed_streak(calls, key):
-    """(failures, valve): how many runs of `key` failed in a row before the newest call, by
-    the rules in the module docstring, and whether the newest of them was this hook's deny.
-    Calls without a result yet (the one being asked for, or an interrupted one) are skipped."""
+def tool_calls(lines, agent=None):
+    """The newest MAX_CALLS tool calls of one agent in `lines`, oldest first (see Stream)."""
+    stream = Stream()
+    for raw in lines:
+        entry = parse(raw)
+        if entry is not None and belongs(entry, agent):
+            stream.feed(entry)
+    return list(stream.calls)
+
+
+def failed_streak(calls, key, current=None, since=None, limit=None):
+    """(failures, valve): how many runs of `key` failed in a row before the call being asked
+    about, by the rules in the module docstring, and whether the newest of them was this
+    hook's deny. `current` is that call's tool_use id, when the event gives it; `since` leaves
+    out calls whose line starts at or before that offset (the hook's read window); the walk
+    stops once `limit` failures are counted, since more change nothing.
+
+    A call without a result yet is the one being asked about (its id is `current`, or with
+    no id it runs `key`) and is skipped, or a read-only one and is skipped, or else it may
+    already have changed something (an edit running beside the command), so the count stops
+    there and that is no reason to deny."""
     count = 0
     for call in reversed(calls):
+        if since is not None and call["offset"] <= since:
+            break
         name = call["name"]
-        if name in READ_ONLY_TOOLS or not call["done"]:
+        if not call["done"]:
+            if current is not None and call["id"] == current:
+                continue
+            if current is None and name == "Bash" and call["key"] == key:
+                continue
+            if name in READ_ONLY_TOOLS:
+                continue
+            break
+        if name in READ_ONLY_TOOLS or call["sibling"]:
             continue
         if name != "Bash" or call["key"] != key or not call["error"]:
             break
         if call["denied"]:
             return count, count == 0
         count += 1
+        if limit is not None and count >= limit:
+            break
     return count, False
 
 
@@ -212,9 +277,12 @@ def handle(data):
     if key is None or not (isinstance(path, str) and path):
         return None
     agent = data.get("agent_id")
-    calls = tool_calls(tail_lines(path), agent if isinstance(agent, str) and agent else None)
-    count, valve = failed_streak(calls, key)
-    if valve or count < retry_limit():
+    current = data.get("tool_use_id")
+    calls = tool_calls(tail_lines(path, TAIL_BYTES), agent if isinstance(agent, str) and agent else None)
+    limit = retry_limit()
+    count, valve = failed_streak(calls, key, current if isinstance(current, str) else None,
+                                 limit=limit)
+    if valve or count < limit:
         return None
     return {"hookSpecificOutput": {
         "hookEventName": "PreToolUse",

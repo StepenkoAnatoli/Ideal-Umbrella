@@ -30,16 +30,20 @@ class Transcript:
             f.write(json.dumps(entry) + "\n")
 
     def call(self, name, tool_input, error=None, result="out"):
-        """A tool call, and its result unless error is None and result is None."""
+        """A tool call, and its result unless result is None; returns its tool_use id."""
         self.n += 1
         tid = f"toolu_{self.n}"
         self._write({"type": "assistant", "message": {"content": [
             {"type": "tool_use", "id": tid, "name": name, "input": tool_input}]}})
         if result is not None:
-            block = {"type": "tool_result", "tool_use_id": tid, "content": result}
-            if error is not None:
-                block["is_error"] = error
-            self._write({"type": "user", "message": {"content": [block]}})
+            self.result(tid, error, result)
+        return tid
+
+    def result(self, tid, error=None, result="out"):
+        block = {"type": "tool_result", "tool_use_id": tid, "content": result}
+        if error is not None:
+            block["is_error"] = error
+        self._write({"type": "user", "message": {"content": [block]}})
 
     def bash(self, command, fail=True, result=None):
         self.call("Bash", {"command": command}, error=True if fail else None,
@@ -49,12 +53,14 @@ class Transcript:
         self._write({"type": "system", "subtype": "compact_boundary"})
 
 
-def ask(guard, transcript, command, agent=None):
+def ask(guard, transcript, command, agent=None, tool_use_id=None):
     """The guard's answer for a Bash call: True when it lets the call through."""
     data = {"hook_event_name": "PreToolUse", "session_id": "s-1", "tool_name": "Bash",
             "tool_input": {"command": command}, "transcript_path": str(transcript.path)}
     if agent:
         data["agent_id"] = agent
+    if tool_use_id:
+        data["tool_use_id"] = tool_use_id
     answer = guard.handle(data)
     if answer is None:
         return True
@@ -262,8 +268,11 @@ def test_retry_count_replays_the_rule(tmp_path):
     done = count(str(tmp_path / "projects"))
     assert done.returncode == 0, done.stderr
     assert "transcripts: 2  Bash calls: 10  retries after 3+ failures in a row: 3" in done.stdout
-    assert "    2  npm test" in done.stdout
-    assert "    1  cargo build" in done.stdout
+    assert "    2  " in done.stdout and " npm\n" in done.stdout
+    assert "    1  " in done.stdout and " cargo\n" in done.stdout
+    assert "npm test" not in done.stdout and "cargo build" not in done.stdout
+    shown = count(str(tmp_path / "projects"), "--show-commands").stdout
+    assert " npm  npm test\n" in shown and " cargo  cargo build\n" in shown
     assert "retries after 2+ failures in a row: 5" in count(str(tmp_path / "projects"), "--limit", "2").stdout
 
 
@@ -275,3 +284,194 @@ def test_retry_count_names_a_missing_or_empty_folder(tmp_path):
     assert done.returncode == 1
     assert "no transcripts" in done.stderr
     assert count(str(tmp_path), "--limit", "0").returncode == 2
+
+
+# Calls that have no result yet (review on PR #47)
+
+def test_a_pending_edit_after_the_failures_lets_the_call_through(guard, t):
+    for _ in range(3):
+        t.bash("make")
+    t.call("Edit", {"file_path": "/x.py", "old_string": "a", "new_string": "b"}, result=None)
+    assert ask(guard, t, "make")
+    t.call("Read", {"file_path": "/x.py"}, result=None)     # a pending read changes nothing
+    assert ask(guard, t, "make")
+
+
+def test_a_pending_read_does_not(guard, t):
+    for _ in range(3):
+        t.bash("make")
+    t.call("Grep", {"pattern": "x"}, result=None)
+    assert not ask(guard, t, "make")
+
+
+def test_the_event_id_names_the_call_being_asked_about(guard, t):
+    for _ in range(3):
+        t.bash("make")
+    other = t.call("Bash", {"command": "make"}, result=None)   # the same command, run beside
+    mine = t.call("Bash", {"command": "make"}, result=None)
+    assert ask(guard, t, "make", tool_use_id=mine)             # `other` may change things
+    t.result(other, True, "Exit code 1")
+    assert not ask(guard, t, "make", tool_use_id=mine)
+    assert not ask(guard, t, "make")                           # no id: the pending one is it
+
+
+def test_another_ideal_umbrella_guards_deny_is_not_a_run(guard, t):
+    for _ in range(3):
+        t.bash("cat big.log", result="Ideal-Umbrella read guard: big.log has 90000 lines ...")
+    assert ask(guard, t, "cat big.log")
+    t.bash("make")
+    t.bash("cat big.log", result="Ideal-Umbrella read guard: big.log has 90000 lines ...")
+    t.bash("make")
+    t.bash("make")
+    assert not ask(guard, t, "make")
+
+
+def test_only_the_newest_calls_are_looked_at(guard, t, monkeypatch):
+    monkeypatch.setattr(guard, "MAX_CALLS", 5)
+    for _ in range(3):
+        t.bash("make")
+    for _ in range(2):
+        t.call("Read", {"file_path": "/x"})
+    assert not ask(guard, t, "make")      # the newest 5: 3 failures and 2 reads
+    t.call("Read", {"file_path": "/x"})
+    assert ask(guard, t, "make")
+
+
+# The offline replay matches the hook (review on PR #47)
+
+@pytest.fixture
+def counter():
+    return load_module("retry_count", "scripts/retry_count.py")
+
+
+def lines_of(path):
+    with open(path, "rb") as f:
+        return list(f)
+
+
+def test_replay_uses_only_results_written_before_the_call(guard, counter, t):
+    t.bash("make")
+    t.bash("make")
+    third = t.call("Bash", {"command": "make"}, result=None)
+    fourth = t.call("Bash", {"command": "make"}, result=None)   # run beside the third
+    t.result(third, True, "Exit code 1")
+    t.result(fourth, True, "Exit code 1")
+    bash, retries = counter.replay(guard, lines_of(t.path), 3)
+    assert (bash, sum(retries.values())) == (4, 0)   # when the fourth was asked for, 2 had failed
+    t.bash("make")
+    assert sum(counter.replay(guard, lines_of(t.path), 3)[1].values()) == 1
+
+
+def random_transcript(t, rng):
+    """A session of calls with results that come late and out of order, compactions and a
+    subagent's lines."""
+    sub = Transcript.__new__(Transcript)
+    sub.path, sub.agent, sub.n = t.path, "a1", 10000
+    open_calls = []
+    for _ in range(rng.randrange(60, 160)):
+        who = sub if rng.random() < 0.2 else t
+        roll = rng.random()
+        if roll < 0.55:
+            tid = who.call("Bash", {"command": rng.choice(["make"] * 6 + ["pytest -q", "ls"])},
+                           result=None)
+        elif roll < 0.68:
+            tid = who.call(rng.choice(["Read", "Read", "Grep", "Edit", "WebFetch"]), {"x": 1},
+                           result=None)
+        elif roll < 0.73:
+            who.compact()
+            continue
+        else:
+            tid = None
+        if tid:
+            open_calls.append((who, tid))
+        while open_calls and rng.random() < 0.85:
+            owner, done = open_calls.pop(rng.randrange(len(open_calls)) if rng.random() < 0.2 else 0)
+            fail = rng.random() < 0.85
+            text = guard_text = "Exit code 1" if fail else "ok"
+            if fail and rng.random() < 0.1:
+                guard_text = "Ideal-Umbrella read guard: no"
+            owner.result(done, True if fail else None, guard_text if fail else text)
+
+
+@pytest.mark.parametrize("seed", range(12))
+@pytest.mark.parametrize("tail", [None, 1500])
+def test_replay_gives_the_hooks_answer_at_every_call(guard, counter, tmp_path, monkeypatch, seed, tail):
+    import random
+    if tail:
+        monkeypatch.setattr(guard, "TAIL_BYTES", tail)
+    monkeypatch.setattr(guard, "MAX_CALLS", 25)
+    t = Transcript(tmp_path / "full.jsonl")
+    random_transcript(t, random.Random(seed))
+    lines = lines_of(t.path)
+    denied = 0
+    prefix = tmp_path / "prefix.jsonl"
+    for i, raw in enumerate(lines):
+        entry = json.loads(raw)
+        blocks = entry.get("message", {}).get("content")
+        if not (isinstance(blocks, list) and blocks and blocks[0].get("name") == "Bash"):
+            continue
+        prefix.write_bytes(b"".join(lines[:i]))
+        p = Transcript.__new__(Transcript)
+        p.path = prefix
+        denied += not ask(guard, p, blocks[0]["input"]["command"], agent=entry.get("agentId"))
+    assert sum(counter.replay(guard, lines, 3)[1].values()) == denied
+
+
+def test_the_random_sessions_do_reach_denies(guard, counter, tmp_path, monkeypatch):
+    import random
+    monkeypatch.setattr(guard, "MAX_CALLS", 25)
+    total = 0
+    for seed in range(12):
+        t = Transcript(tmp_path / f"s{seed}.jsonl")
+        random_transcript(t, random.Random(seed))
+        total += sum(counter.replay(guard, lines_of(t.path), 3)[1].values())
+    assert total >= 30      # else the comparison above proves little
+
+
+def test_replay_time_and_memory_stay_linear(guard, counter):
+    import time
+    lines = []
+    for i in range(30000):
+        tid = f"toolu_{i}"
+        name = "Read" if i % 3 else "Bash"
+        lines.append(json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": tid, "name": name, "input": {"command": "make"}}]}}).encode() + b"\n")
+        lines.append(json.dumps({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": tid, "is_error": True, "content": "x"}]}}).encode() + b"\n")
+    started = time.perf_counter()
+    bash, retries = counter.replay(guard, iter(lines), 3)
+    assert (bash, retries["make"]) == (10000, 9997)
+    assert time.perf_counter() - started < 20
+
+
+@pytest.mark.parametrize("command, secret", [
+    ('curl -H "Authorization: Bearer abc123SECRETxyz" https://api.example.com', "abc123SECRETxyz"),
+    ("mysql -u root -p hunter2 db", "hunter2"),
+    ("mysql --password=hunter2 db", "hunter2"),
+    ("API_KEY=s3cr3tvalue npm run deploy", "s3cr3tvalue"),
+    ("export GITHUB_TOKEN='quoted secret'", "quoted secret"),
+    ("git clone https://anatoli:pa55word@github.com/x/y.git", "pa55word"),
+    ("gh auth login --with-token ghp_abcdefghij0123456789", "ghp_abcdefghij0123456789"),
+    ("aws s3 ls --profile x AKIAABCDEFGHIJKLMNOP", "AKIAABCDEFGHIJKLMNOP"),
+    ("echo dGhpcyBpcyBhIHNlY3JldCB2YWx1ZQ123 | base64 -d", "dGhpcyBpcyBhIHNlY3JldCB2YWx1ZQ123"),
+])
+def test_shown_commands_mask_likely_secrets(counter, command, secret):
+    assert secret not in counter.redact(command, width=500)
+    assert secret not in counter.command_id(command)
+
+
+def test_the_command_id_shows_only_the_program(counter):
+    assert counter.command_id("npm test --token=abc").endswith(" npm")
+    assert counter.command_id("/usr/local/bin/pytest -q").endswith(" pytest")
+    assert counter.command_id("SECRET=abc make").endswith(" ?")
+    assert counter.command_id("npm a") != counter.command_id("npm b")
+    assert counter.redact("make  test\n -j4") == "make test -j4"
+
+
+def test_replay_skips_damaged_lines(guard, counter, t):
+    for _ in range(4):
+        t.bash("make")
+        with open(t.path, "a", encoding="utf-8") as f:
+            f.write('not json\n{"message": "text"}\n{"message": {"content": []}}\n[1]\n'
+                    '{"message": {"content": [1, {"type": "tool_use"}]}}\n')
+    assert counter.replay(guard, lines_of(t.path), 3) == (4, {"make": 1})
