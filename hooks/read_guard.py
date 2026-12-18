@@ -1,0 +1,375 @@
+"""Ideal-Umbrella read guard: stop whole reads of big files before they enter the context.
+
+PreToolUse hook for Read and Bash (opt-in; `--print-config` prints the hook entry).
+A file read whole stays in the context and is paid for again, as a cache read, on every
+later call of the session. When a Read, or a plain `cat`, `head`, `tail`, `nl`, `less`,
+`more` or `bat` in Bash, would put more than IDEAL_UMBRELLA_READ_MAX_LINES lines (default
+350) of one file into the context, the hook denies the call and tells Claude what to do
+instead:
+  - a question about the file goes to scripts/bulk_read.py, which sends the file to a cheap
+    model and prints only the answer, as bullets with line numbers (offered only when
+    IDEAL_UMBRELLA_API_KEY or ANTHROPIC_API_KEY is set and the script is there);
+  - text to edit or quote is read in part, with Read's offset and a limit at or under the
+    threshold (Claude Code requires a Read before an Edit, and a part read counts).
+Moving this rule from CLAUDE.md into a hook is the point: an instruction is advice the
+model may skip, a denied call is not (Spotify's "shunt" plugin, 2026-09, found the same).
+
+What passes untouched: a Read with a limit at or under the threshold, or one whose part
+(offset to the end) is short; a file that is missing, not a regular file, binary (a NUL in
+its first 8 KB), an image, a PDF or a notebook; a Bash command that pipes, redirects, uses
+$(...), backquotes, a variable or a glob in a file name, or reads with -c / --bytes or
+follows (-f). Those are filtered or cannot be judged without running them.
+
+It never blocks by mistake: any error (bad event JSON, a file it cannot read) ends with
+exit 0 and no output, which Claude Code takes as no decision. It reads stdin and the file
+named in the call (stat, then lines counted up to SCAN_BYTES), writes nothing and opens no
+network connection. Stdlib only; run with `python -I`.
+
+Environment:
+  IDEAL_UMBRELLA_READ_MAX_LINES  lines one call may put into the context (default 350)
+  IDEAL_UMBRELLA_READ_GUARD      "off" turns the hook off
+  IDEAL_UMBRELLA_API_KEY         key for scripts/bulk_read.py (ANTHROPIC_API_KEY also counts)
+"""
+import json
+import os
+import shlex
+import stat
+import sys
+from pathlib import Path
+
+DEFAULT_MAX_LINES = 350
+READ_TOOL_LINES = 2000         # Claude Code's Read returns at most this many lines without a limit
+READ_PREFIX_CHARS = 7          # Read numbers each line: "   123\t"
+SCAN_BYTES = 64 * 1024 * 1024  # past this the line count is "at least"
+SNIFF_BYTES = 8192
+SKIP_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".pdf", ".ipynb"}
+READERS = {"cat", "nl", "less", "more", "bat", "batcat", "head", "tail"}
+SEPARATORS = {";", "&&", "||", "&"}
+UNSAFE = set("$`*?[{")         # a word with one of these is expanded by the shell: cannot judge it
+
+HERE = Path(__file__).resolve().parent
+BULK_READ = HERE.parent / "scripts" / "bulk_read.py"
+
+
+def _quote(value):
+    if os.name == "nt":
+        return '"' + str(value).replace('"', '\\"') + '"'
+    return shlex.quote(str(value))
+
+
+def max_lines():
+    value = os.environ.get("IDEAL_UMBRELLA_READ_MAX_LINES", "")
+    try:
+        number = int(value)
+    except ValueError:
+        return DEFAULT_MAX_LINES
+    return number if number > 0 else DEFAULT_MAX_LINES
+
+
+class FileInfo:
+    """Line count and size of a regular text file, or None from inspect() when it is not one."""
+
+    def __init__(self, path, lines, size, complete):
+        self.path = path
+        self.lines = lines          # lines counted; a lower bound when complete is False
+        self.size = size
+        self.complete = complete
+
+
+def inspect(path):
+    if path.suffix.lower() in SKIP_SUFFIXES:
+        return None
+    try:
+        info = os.stat(path)            # follows links; a FIFO or device is never opened
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    lines = 0
+    read = 0
+    last = b""
+    try:
+        with open(path, "rb") as f:
+            first = True
+            while read < SCAN_BYTES:
+                chunk = f.read(min(1024 * 1024, SCAN_BYTES - read))
+                if not chunk:
+                    break
+                if first and b"\0" in chunk[:SNIFF_BYTES]:
+                    return None
+                first = False
+                lines += chunk.count(b"\n")
+                read += len(chunk)
+                last = chunk[-1:]
+            complete = not f.read(1)
+    except OSError:
+        return None
+    if complete and last and last != b"\n":
+        lines += 1                      # a last line without a line break is still a line
+    return FileInfo(path, lines, info.st_size, complete)
+
+
+def tokens_estimate(info, printed, numbered):
+    """About how many tokens `printed` lines of the file are, at 4 characters a token."""
+    if not info.lines:
+        return 0
+    chars = info.size * min(printed, info.lines) / info.lines
+    if numbered:
+        chars += READ_PREFIX_CHARS * printed
+    return int(chars / 4)
+
+
+# ---------------------------------------------------------------- Read
+
+def check_read(tool_input, cwd, limit):
+    path = Path(str(tool_input.get("file_path", "")))
+    if not str(path):
+        return None
+    if not path.is_absolute() and cwd:
+        path = Path(cwd) / path
+    asked = tool_input.get("limit")
+    if isinstance(asked, int) and not isinstance(asked, bool) and 0 < asked <= limit:
+        return None
+    info = inspect(path)
+    if info is None:
+        return None
+    offset = tool_input.get("offset")
+    start = offset if isinstance(offset, int) and not isinstance(offset, bool) and offset > 1 else 1
+    remaining = max(info.lines - (start - 1), 0)
+    cap = asked if isinstance(asked, int) and not isinstance(asked, bool) and asked > 0 else READ_TOOL_LINES
+    printed = min(remaining, cap)
+    if printed <= limit and info.complete:
+        return None
+    if not info.complete:
+        printed = cap
+    return Finding("Read", info, printed, numbered=True)
+
+
+# ---------------------------------------------------------------- Bash
+
+class Finding:
+    def __init__(self, tool, info, printed, numbered):
+        self.tool = tool
+        self.info = info
+        self.printed = printed
+        self.numbered = numbered
+
+
+def _segments(line):
+    lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    segment = []
+    for token in lexer:
+        if token in SEPARATORS:
+            yield segment
+            segment = []
+        else:
+            segment.append(token)
+    yield segment
+
+
+def _count(value):
+    """'500' -> 500; anything else (a size suffix, a sign) -> None."""
+    return int(value) if value.isdigit() else None
+
+
+def _printed_by(program, args):
+    """(files, how): how(info) gives the lines printed from one file, or None when the
+    command cannot be judged (an option it does not know, -c, -f)."""
+    files = []
+    mode = ("all", None)
+    after_dashes = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if after_dashes or not arg.startswith(("-", "+")) or arg in ("-", "+"):
+            if arg == "-":
+                return None             # stdin
+            files.append(arg)
+        elif arg == "--":
+            after_dashes = True
+        elif program in ("head", "tail"):
+            value = None
+            if arg in ("-n", "--lines"):
+                if i + 1 >= len(args):
+                    return None
+                value = args[i + 1]
+                i += 1
+            elif arg.startswith("--lines="):
+                value = arg[len("--lines="):]
+            elif arg.startswith("-n"):
+                value = arg[2:]
+            elif arg[1:].isdigit() and arg[0] == "-":
+                value = arg[1:]
+            elif program == "tail" and arg[0] == "+" and arg[1:].isdigit():
+                value = arg
+            elif arg in ("-q", "-v", "--quiet", "--silent", "--verbose"):
+                value = None
+            else:
+                return None             # -c, --bytes, -f, -F, --follow, anything unknown
+            if value is not None:
+                if value.startswith("+") and program == "tail" and _count(value[1:]) is not None:
+                    mode = ("from", _count(value[1:]))
+                elif value.startswith("-") and program == "head" and _count(value[1:]) is not None:
+                    mode = ("but_last", _count(value[1:]))
+                elif _count(value) is not None:
+                    mode = ("first", _count(value))
+                else:
+                    return None
+        elif program in ("bat", "batcat") and (arg.startswith("-r") or arg.startswith("--line-range")):
+            return None
+        i += 1
+    if program in ("head", "tail") and mode[0] == "all":
+        mode = ("first", 10)
+
+    def how(info):
+        kind, number = mode
+        if kind == "all":
+            return info.lines
+        if kind == "first":
+            return min(number, info.lines)
+        if kind == "from":
+            return max(info.lines - number + 1, 0)
+        return max(info.lines - number, 0)     # head -n -N: all but the last N
+    return files, how
+
+
+def check_bash(tool_input, cwd, limit):
+    command = str(tool_input.get("command", ""))
+    if "`" in command or "$(" in command:
+        return None
+    here = cwd
+    worst = None
+    for line in command.splitlines():
+        try:
+            segments = list(_segments(line))
+        except ValueError:
+            return None                 # an unclosed quote: the shell will refuse it anyway
+        for words in segments:
+            while words and "=" in words[0] and not words[0].startswith("=") \
+                    and words[0].split("=", 1)[0].isidentifier():
+                words = words[1:]       # FOO=1 cat file
+            if not words:
+                continue
+            if any(not w[:1].isalnum() and w[:1] not in "-+./_~" for w in words):
+                continue                # | > < ( ) and the like: piped, redirected, a subshell
+            program = os.path.basename(words[0])
+            if program == "cd":
+                target = words[1] if len(words) > 1 else "~"
+                if UNSAFE & set(target) or target == "-" or here is None:
+                    here = None
+                else:
+                    here = str(Path(here) / os.path.expanduser(target))
+                continue
+            if program not in READERS:
+                continue
+            parsed = _printed_by(program, words[1:])
+            if parsed is None:
+                continue
+            files, how = parsed
+            for name in files:
+                if UNSAFE & set(name):
+                    continue
+                path = Path(os.path.expanduser(name))
+                if not path.is_absolute():
+                    if here is None:
+                        continue
+                    path = Path(here) / path
+                info = inspect(path)
+                if info is None:
+                    continue
+                printed = how(info)
+                if printed > limit and (worst is None or printed > worst.printed):
+                    worst = Finding(program, info, printed, numbered=program == "nl")
+    return worst
+
+
+# ---------------------------------------------------------------- message
+
+def key_is_set():
+    return bool(os.environ.get("IDEAL_UMBRELLA_API_KEY") or os.environ.get("ANTHROPIC_API_KEY"))
+
+
+def reason(finding, limit):
+    info = finding.info
+    size = f"{info.lines:,}" if info.complete else f"more than {info.lines:,}"
+    tokens = tokens_estimate(info, finding.printed, finding.numbered)
+    what = "this Read" if finding.tool == "Read" else f"this `{finding.tool}`"
+    about = f" (about {tokens // 1000:,}k tokens)" if info.complete and tokens >= 1000 else ""
+    lines = [
+        f"Ideal-Umbrella read guard: {info.path} has {size} lines, and {what} would put "
+        f"{finding.printed:,} of them{about} into the context, where every later call pays for "
+        f"them again. The limit is {limit} lines per call. Instead:",
+    ]
+    if key_is_set() and BULK_READ.is_file():
+        lines.append(
+            f"- To learn something about the file, ask a cheaper model, which reads it and prints "
+            f"only bullets with line numbers: {_quote(sys.executable)} -I {_quote(BULK_READ)} "
+            f"--question \"<what you need to know>\" {_quote(info.path)} (more files may follow).")
+    lines.append(
+        f"- To edit or quote exact text, find the lines (Grep, or the bullets' line numbers) and "
+        f"Read only those: offset plus a limit of {limit} or less. Read the next part the same "
+        f"way if you need it.")
+    return "\n".join(lines)
+
+
+def decide(event):
+    if os.environ.get("IDEAL_UMBRELLA_READ_GUARD", "").strip().lower() == "off":
+        return None
+    tool = event.get("tool_name")
+    tool_input = event.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
+    cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else os.getcwd()
+    limit = max_lines()
+    if tool == "Read":
+        finding = check_read(tool_input, cwd, limit)
+    elif tool == "Bash":
+        finding = check_bash(tool_input, cwd, limit)
+    else:
+        return None
+    if finding is None:
+        return None
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason(finding, limit),
+        }
+    }
+
+
+def print_config():
+    """Print a hook entry that points at this interpreter and this file."""
+    command = f"{_quote(sys.executable)} -I {_quote(Path(__file__).resolve())}"
+    print(json.dumps({
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": "Read|Bash",
+                "hooks": [{"type": "command", "command": command, "timeout": 10}],
+            }]
+        }
+    }, indent=2))
+
+
+def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    if sys.argv[1:] == ["--print-config"]:
+        print_config()
+        return 0
+    try:
+        raw = sys.stdin.buffer.read().decode("utf-8")
+        event = json.loads(raw)
+        decision = decide(event) if isinstance(event, dict) else None
+        if decision is not None:
+            print(json.dumps(decision))
+    except Exception:       # noqa: BLE001 - a guard that fails lets the call through
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
