@@ -165,11 +165,11 @@ def test_a_compaction_starts_the_count_again(guard, t):
     assert ask(guard, t, "make")
 
 
-def test_the_pending_call_and_unanswered_calls_are_skipped(guard, t):
+def test_the_pending_call_is_skipped_by_its_id(guard, t):
     for _ in range(3):
         t.bash("make")
-    t.call("Bash", {"command": "make"}, result=None)   # this call, already in the transcript
-    assert not ask(guard, t, "make")
+    mine = t.call("Bash", {"command": "make"}, result=None)   # this call, already written
+    assert not ask(guard, t, "make", tool_use_id=mine)
 
 
 def test_subagent_lines_are_kept_apart(guard, tmp_path):
@@ -323,7 +323,7 @@ def test_the_event_id_names_the_call_being_asked_about(guard, t):
     assert ask(guard, t, "make", tool_use_id=mine)             # `other` may change things
     t.result(other, True, "Exit code 1")
     assert not ask(guard, t, "make", tool_use_id=mine)
-    assert not ask(guard, t, "make")                           # no id: the pending one is it
+    assert ask(guard, t, "make")                               # no id: is `mine` this call?
 
 
 def test_another_ideal_umbrella_guards_deny_is_not_a_run(guard, t):
@@ -497,13 +497,26 @@ def test_replay_skips_damaged_lines(guard, counter, t):
 
 # Review round 2 on PR #47
 
-def test_without_an_id_one_pending_copy_is_the_call_two_are_not_sure(guard, t):
+def test_without_an_id_a_pending_copy_lets_the_call_through(guard, t):
     for _ in range(3):
         t.bash("make")
+    assert not ask(guard, t, "make")            # nothing pending: denied with or without an id
+    earlier = t.call("Bash", {"command": "make"}, result=None)
+    # It may be this call, or an earlier run still going while this one is not written yet.
+    assert ask(guard, t, "make")
+    assert ask(guard, t, "make", tool_use_id="toolu_not_written_yet")
+    assert not ask(guard, t, "make", tool_use_id=earlier)
     t.call("Bash", {"command": "make"}, result=None)
-    assert not ask(guard, t, "make")            # the one pending run is the call itself
-    t.call("Bash", {"command": "make"}, result=None)
-    assert ask(guard, t, "make")                # two: the other may already change things
+    assert ask(guard, t, "make")
+
+
+def test_without_an_id_other_pending_calls_still_count_as_before(guard, t):
+    for _ in range(3):
+        t.bash("make")
+    t.call("Grep", {"pattern": "x"}, result=None)
+    assert not ask(guard, t, "make")
+    t.call("Bash", {"command": "ls"}, result=None)
+    assert ask(guard, t, "make")
 
 
 def test_a_batch_with_an_edit_beside_the_command_is_let_through(guard, counter, t):

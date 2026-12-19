@@ -6,8 +6,9 @@ whole context once more. `config/CLAUDE.md` already says to stop after 3 failed 
 rule is advice the model can skip, a denied call is not.
 
 Before a Bash call the hook reads the end of the session transcript (TAIL_BYTES) and walks
-back from the newest tool call, skipping the call being asked about (by the event's
-tool_use_id when it has one). It counts the earlier runs of exactly the same command that
+back from the newest tool call, skipping the call being asked about (found by the event's
+tool_use_id; without one, a pending run of the same command makes the hook let the call
+through, since it cannot tell whether that run is this call). It counts the earlier runs of exactly the same command that
 failed (their tool result is an error) and stops counting at the first of:
   - a run of the same command that worked;
   - any other Bash command (it may have changed what the command needs);
@@ -237,21 +238,19 @@ def failed_streak(calls, key, current=None, since=None, limit=None):
     out calls whose line starts at or before that offset (the hook's read window); the walk
     stops once `limit` failures are counted, since more change nothing.
 
-    A call without a result yet is the one being asked about and is skipped: the one whose
-    id is `current`, or with no id the newest pending run of `key` (a second one could be a
-    copy running beside it, so it stops the count). A pending read-only call is skipped too.
-    Any other pending call may already have changed something (an edit running beside the
-    command), so the count stops there and that is no reason to deny."""
-    count, skipped_self = 0, False
+    A call without a result yet is skipped when it is the one being asked about (its id is
+    `current`) or read-only. Any other pending call may already have changed something (an
+    edit running beside the command, or an earlier run of the same command), so the count
+    stops there and that is no reason to deny. Without `current` a pending run of `key`
+    cannot be told from the call itself (the hook may run before or after its message is
+    written), so it stops the count too: the guard fails open."""
+    count = 0
     for call in reversed(calls):
         if since is not None and call["offset"] <= since:
             break
         name = call["name"]
         if not call["done"]:
             if current is not None and call["id"] == current:
-                continue
-            if current is None and not skipped_self and name == "Bash" and call["key"] == key:
-                skipped_self = True
                 continue
             if name in READ_ONLY_TOOLS:
                 continue
