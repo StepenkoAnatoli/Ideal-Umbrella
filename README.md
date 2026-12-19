@@ -134,6 +134,28 @@ Call get_usage and list every context category with its tokens.
 
 Expected: context categories include `cache_read`, `cache_creation`, `input`, `output` with totals reflecting the 250k compact window and reduced skill listing.
 
+## Retry guard (opt-in)
+
+`config/CLAUDE.md` asks Claude to stop after 3 failed attempts at one fix, but a rule is advice the model can skip. `hooks/retry_guard.py` makes it hold for shell commands: when exactly the same command has failed 3 times in a row with nothing changed in between, the next run is denied once, with a reason asking Claude to say what fails or to change something first. Each retry costs a full read of the context, so a stuck loop is one of the quickest ways to spend tokens for nothing.
+
+A run that worked, any other shell command, a file edit, a compaction or any other tool ends the streak; `Read`, `Grep`, `Glob`, `LS` and `TodoWrite` do not, since they change nothing, and neither does a command another Ideal-Umbrella guard denied, since it never ran. A call still running beside the command (an edit in the same batch, or another run of the same command) also ends it, because it may already have changed something. The hook tells its own call apart by the event's `tool_use_id`; when an event has none and a run of the same command is still pending, it cannot tell, so it lets the call through. Only the newest 200 tool calls are looked at. When Claude asks again right after a deny, the call goes through, so a command that really must repeat (waiting for a server) is never stuck. Subagents are counted on their own.
+
+It is not part of `config/install.py`. To turn it on, print the hook entry and merge it into `~/.claude/settings.json` (or a project's `.claude/settings.json`):
+
+```bash
+python -I hooks/retry_guard.py --print-config
+```
+
+`IDEAL_UMBRELLA_RETRY_LIMIT` sets the number of failures (default 3) and `IDEAL_UMBRELLA_RETRY_GUARD=off` turns it off. It keeps no state, starts no process and opens no network connection: it reads the event on stdin and the last 4 MB of the transcript, and writes only an error log, `~/.claude/ballast/retry_guard.log`. Any error lets the call through.
+
+To see whether it would help you, count the calls it would have asked about in your own transcripts (read-only):
+
+```bash
+python -I scripts/retry_count.py            # ~/.claude/projects; or name folders, and --limit N
+```
+
+It replays each transcript line by line, so a call is judged as the hook judges it: on its own message (the calls beside it in the same batch) and the lines before it, never a later result, with the hook's read window and call limit. It reads one line at a time. It prints the number of transcripts and Bash calls, how many the guard would have denied, and the commands retried most, by a short hash and the program name only, because a command can hold a password or a token. `--hash-only` leaves the program name out too, for a report you pass on. `--show-commands` adds the command text with likely secrets masked; the masking is best effort, not a way to clean a transcript, so keep that output to yourself. No number is given here: it has not been run on real transcripts yet. The idea of watching for an agent stuck in a loop comes from gstack's runaway-stopper (MIT); no code was copied.
+
 ## Savings line
 
 The hook prints one line to you on every prompt, as a `systemMessage` that Claude Code shows and never sends to the model:
