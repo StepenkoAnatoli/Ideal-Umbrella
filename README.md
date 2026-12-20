@@ -158,7 +158,7 @@ Thresholds can be tuned with `IDEAL_UMBRELLA_HANDOFF_AT` (default 150000; each o
 
 ## Re-read guard (opt-in)
 
-`hooks/reread_guard.py` stops Claude from reading a file again when nothing has changed. After a `Read`, it notes the file's SHA-256 for that session; when the same `Read` (same file, same `offset`, `limit` and `pages`, same subagent) comes again, the file still hashes the same and the transcript holds no compaction since, it denies the call once and tells Claude the earlier result is still current. A second identical `Read` goes through, so a result Claude no longer has (cleared tool results, a summary) is never out of reach. A file over 32 MB is never denied. The installer does not add it; to try it, print the hook entries and merge them into `~/.claude/settings.json` by hand:
+`hooks/reread_guard.py` stops Claude from reading a file again when nothing has changed. It hashes the file just before and just after each `Read` and, when the two match, notes that SHA-256 for the session (a file that changed while it was read is not noted); when the same `Read` (same file, same `offset`, `limit` and `pages`, same subagent) comes again, the file still hashes the same and the transcript holds no compaction since, it denies the call once and tells Claude the earlier result is still current. A second identical `Read` goes through, so a result Claude no longer has (cleared tool results, a summary) is never out of reach. A file over 32 MB is never denied. The installer does not add it; to try it, print the hook entries and merge them into `~/.claude/settings.json` by hand:
 
 ```bash
 python -I hooks/reread_guard.py --print-config

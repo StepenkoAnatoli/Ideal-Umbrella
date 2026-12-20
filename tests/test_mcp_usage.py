@@ -112,3 +112,21 @@ def test_runs_isolated(setup):
                              "--claude-json", str(claude_json)], capture_output=True, env=clean_env(), timeout=60)
     assert result.returncode == 0, result.stderr
     assert b"figma" in result.stdout
+
+
+def test_a_call_goes_to_the_longest_matching_server_only(mcp_usage):
+    # Codex P2 on #46: with servers "foo" and "foo__bar", mcp__foo__bar__ping matched both,
+    # so the unused "foo" was reported as used.
+    servers = [("foo", "user", "u"), ("foo__bar", "user", "u")]
+    calls = mcp_usage.collections.Counter({"mcp__foo__bar__ping": 2})
+    rows, unclaimed = mcp_usage.report(servers, calls, {})
+    by_name = {row[0]: row[3] for row in rows}
+    assert by_name == {"foo": 0, "foo__bar": 2}
+    assert not unclaimed
+
+
+def test_one_server_in_two_scopes_gets_the_call_in_both(mcp_usage):
+    servers = [("db", "user", "u"), ("db", "project", "p")]
+    calls = mcp_usage.collections.Counter({"mcp__db__query": 1})
+    rows, _ = mcp_usage.report(servers, calls, {})
+    assert [row[3] for row in rows] == [1, 1]

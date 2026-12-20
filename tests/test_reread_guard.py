@@ -212,3 +212,37 @@ def test_old_state_files_are_pruned(guard, files, tmp_path):
     assert read(guard, source, transcript)
     assert not old.exists()
     assert other.exists()   # only this hook's own files
+
+
+def test_a_file_changed_during_the_read_is_not_cached(guard, files):
+    # Codex P2 on #46: the file changes after Read took its bytes but before PostToolUse hashes
+    # it, so the stored hash would belong to content Claude never saw.
+    source, transcript = files
+    assert guard.handle(event("PreToolUse", source, transcript)) is None
+    source.write_text("print('changed while reading')\n", encoding="utf-8")
+    assert guard.handle(event("PostToolUse", source, transcript)) is None
+    assert read(guard, source, transcript)        # not denied: the old result is not current
+
+
+def test_a_read_with_no_pretooluse_is_not_cached(guard, files):
+    # Without the PreToolUse hash there is nothing to tie the result to, so nothing is stored.
+    source, transcript = files
+    assert guard.handle(event("PostToolUse", source, transcript)) is None
+    assert read(guard, source, transcript)
+
+
+@pytest.mark.parametrize("record", [
+    {"denied": False, "at": 0},
+    {"denied": False, "at": 0, "sha256": None},
+    {"denied": False, "at": 0, "sha256": 5},
+])
+def test_a_record_without_a_hash_never_denies(guard, files, tmp_path, record):
+    # Codex P2 on #46: a stored hash of None matched file_digest() of None (missing, unreadable
+    # or too large file) and denied the Read.
+    source, transcript = files
+    key, _ = guard.read_key(event("PreToolUse", source, transcript))
+    state = tmp_path / "state" / "reread-s-1.json"
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text(json.dumps({key: record}), encoding="utf-8")
+    source.unlink()
+    assert guard.handle(event("PreToolUse", source, transcript)) is None

@@ -3,9 +3,10 @@ read the same lines in this session.
 
 Opt-in hook for PreToolUse and PostToolUse, both with the matcher "Read". Claude Code sends
 the whole file again on every Read, even when nothing in it changed, and every later call of
-the session pays for the copy. This hook remembers each successful Read (PostToolUse): the
-file, the arguments (offset, limit, pages), a SHA-256 of the file and how far the transcript
-had got. On the next Read with the same arguments (PreToolUse) it denies the call when:
+the session pays for the copy. This hook hashes the file just before each Read (PreToolUse)
+and again just after it (PostToolUse); when the two hashes match it remembers the read: the
+file, the arguments (offset, limit, pages), the SHA-256 and how far the transcript had got. A
+file that changed while it was being read is not remembered. On the next Read with the same arguments (PreToolUse) it denies the call when:
   - the file's SHA-256 is unchanged (an Edit, a Write or a shell command that changed it lets
     the read through);
   - the transcript holds no compaction since that read (a compaction drops the old result);
@@ -219,8 +220,12 @@ def handle(data):
         digest = file_digest(path)
         at = transcript_size(data)
         state = load_state(state_path)
-        state.pop(key, None)   # re-insert, so the newest read is last and kept longest
-        if digest is not None and at is not None:
+        record = state.pop(key, None)   # re-insert, so the newest read is last and kept longest
+        before = record.get("pre") if isinstance(record, dict) else None
+        # Store the read only when the file hashed the same just before the Read ran and just
+        # after it: then the bytes Read returned are the bytes hashed. A file that changed in
+        # between (another session, an editor) is not stored, so its next Read goes through.
+        if digest is not None and digest == before and at is not None:
             state[key] = {"sha256": digest, "at": at, "denied": False}
         save_state(state_path, state)
         prune_state(state_dir())
@@ -229,9 +234,16 @@ def handle(data):
         return None
     state = load_state(state_path)
     record = state.get(key)
-    if not isinstance(record, dict) or record.get("denied") is not False:
-        return None   # never read, or already denied once: let it through
-    if record.get("sha256") != file_digest(path) or compacted_since(data, record.get("at")):
+    digest = file_digest(path)
+    stored = record.get("sha256") if isinstance(record, dict) else None
+    if (not isinstance(stored, str) or digest is None or stored != digest
+            or record.get("denied") is not False or compacted_since(data, record.get("at"))):
+        # Never read, already denied once, damaged, changed, unhashable or compacted: the Read
+        # goes ahead. Note the hash now, so PostToolUse can check the file did not change
+        # while it was read.
+        state.pop(key, None)
+        state[key] = {"pre": digest}
+        save_state(state_path, state)
         return None
     record["denied"] = True
     save_state(state_path, state)

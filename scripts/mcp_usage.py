@@ -127,9 +127,17 @@ def report(servers, calls, last):
     configured server claims."""
     rows = []
     claimed = set()
+    prefixes = {tool_prefix(server) for server, _, _ in servers}
+    # A tool belongs to the longest configured prefix it starts with, so with servers "foo"
+    # and "foo__bar" the call mcp__foo__bar__ping counts for foo__bar alone.
+    owner = {}
+    for tool in calls:
+        matches = [p for p in prefixes if tool.startswith(p)]
+        if matches:
+            owner[tool] = max(matches, key=len)
     for server, scope, where in servers:
         prefix = tool_prefix(server)
-        tools = [t for t in calls if t.startswith(prefix)]
+        tools = [t for t in calls if owner.get(t) == prefix]
         claimed.update(tools)
         stamps = [last[t] for t in tools if t in last]
         rows.append((server, scope, where, sum(calls[t] for t in tools), len(tools),
