@@ -27,6 +27,7 @@ answer, 1 on any error, 2 on a usage error.
 import argparse
 import json
 import os
+import stat
 import sys
 import urllib.error
 import urllib.request
@@ -38,8 +39,10 @@ DEFAULT_MODEL = "claude-haiku-5-5"
 DEFAULT_MAX_TOKENS = 2000
 DEFAULT_MAX_CHARS = 350_000
 TIMEOUT_SECONDS = 120
-# $ per million tokens (input, output), prompts up to 100K tokens; checked 2026-12-18.
-PRICES = {"claude-haiku-5-5": (0.10, 0.50)}
+# $ per million tokens (input, output) for prompts up to TIER_TOKENS input tokens, then above
+# it; checked 2026-12-18.
+TIER_TOKENS = 100_000
+PRICES = {"claude-haiku-5-5": ((0.10, 0.50), (0.50, 2.50))}
 
 SYSTEM = (
     "You answer questions about the files given to you, for a coding agent that has not read "
@@ -63,18 +66,25 @@ def load(paths, max_chars):
     """[(path, text with line numbers, line count)], or UsageError."""
     loaded = []
     total = 0
+    too_many = UsageError(
+        f"the files come to more than {max_chars:,} characters; ask about fewer files at a "
+        f"time or raise --max-chars (above about 100K tokens the price per token goes up)")
     for name in paths:
         path = Path(name)
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            if not stat.S_ISREG(os.stat(path).st_mode):
+                raise UsageError(f"{name} is not a regular file")   # a FIFO would hang the read
+            budget = max_chars - total
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read(budget + 1)       # never more than the limit allows, plus one
         except OSError as exc:
             raise UsageError(f"cannot read {name}: {exc.strerror or exc}") from None
+        if len(text) > budget:
+            raise too_many
         body = numbered(text)
         total += len(body)
         if total > max_chars:
-            raise UsageError(
-                f"the files come to more than {max_chars:,} characters; ask about fewer files at a "
-                f"time or raise --max-chars (above about 100K tokens the price per token goes up)")
+            raise too_many
         loaded.append((name, body, text.count("\n") + (0 if text.endswith("\n") or not text else 1)))
     return loaded
 
@@ -116,10 +126,12 @@ def api_error(exc):
 
 
 def cost(model, usage):
-    price = PRICES.get(model)
-    if price is None:
+    tiers = PRICES.get(model)
+    if tiers is None:
         return None
-    return (usage.get("input_tokens", 0) * price[0] + usage.get("output_tokens", 0) * price[1]) / 1e6
+    tokens_in = usage.get("input_tokens", 0)
+    price = tiers[0] if tokens_in <= TIER_TOKENS else tiers[1]
+    return (tokens_in * price[0] + usage.get("output_tokens", 0) * price[1]) / 1e6
 
 
 def answer_text(response):

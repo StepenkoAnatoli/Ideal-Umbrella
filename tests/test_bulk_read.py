@@ -1,6 +1,7 @@
 """scripts/bulk_read.py: the request it sends, the answer it prints and every error path, against a
 local fake of the Messages API (no network, no key spent)."""
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -8,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from conftest import ROOT, clean_env
+from conftest import ROOT, clean_env, load_module
 
 SCRIPT = ROOT / "scripts" / "bulk_read.py"
 
@@ -189,3 +190,47 @@ def test_bad_json_answer_is_one_line(big):
         result = run(["--question", "q", str(big)], url=api.url)
     assert result.returncode == 1
     assert "Traceback" not in result.stderr
+
+
+# ---------------------------------------------------------------- review round 1 (Codex, PR #45)
+
+def test_a_big_file_is_refused_without_reading_it_whole(tmp_path, monkeypatch):
+    bulk = load_module("bulk_read", "scripts/bulk_read.py")
+    f = tmp_path / "huge.log"
+    f.write_text("y" * 200_000 + "\n", encoding="utf-8")
+    sizes = []
+    real_open = open
+
+    def spy_open(*args, **kwargs):
+        handle = real_open(*args, **kwargs)
+        real_read = handle.read
+
+        def read(n=-1):
+            sizes.append(n)
+            return real_read(n)
+        handle.read = read
+        return handle
+    monkeypatch.setattr("builtins.open", spy_open)
+    with pytest.raises(bulk.UsageError):
+        bulk.load([str(f)], 1000)
+    assert sizes and all(0 <= n <= 1001 for n in sizes)
+
+
+def test_a_fifo_or_folder_is_refused(tmp_path):
+    result = run(["--question", "q", "--dry-run", str(tmp_path)], key=None)
+    assert result.returncode == 2 and "not a regular file" in result.stderr
+    if not hasattr(os, "mkfifo"):
+        return
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    result = subprocess.run([sys.executable, "-I", str(SCRIPT), "--question", "q", "--dry-run", str(fifo)],
+                            cwd=ROOT, env=clean_env(), capture_output=True, text=True, encoding="utf-8",
+                            timeout=20)
+    assert result.returncode == 2 and "not a regular file" in result.stderr
+
+
+def test_cost_uses_the_higher_tier_above_100k_input_tokens():
+    bulk = load_module("bulk_read", "scripts/bulk_read.py")
+    assert bulk.cost("claude-haiku-5-5", {"input_tokens": 120_000, "output_tokens": 2_000}) == pytest.approx(0.065)
+    assert bulk.cost("claude-haiku-5-5", {"input_tokens": 40_000, "output_tokens": 300}) == pytest.approx(0.00415)
+    assert bulk.cost("claude-haiku-5-5", {"input_tokens": 100_000, "output_tokens": 0}) == pytest.approx(0.01)

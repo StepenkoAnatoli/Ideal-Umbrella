@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from conftest import ROOT, clean_env
+from conftest import ROOT, clean_env, load_module
 
 HOOK = ROOT / "hooks" / "read_guard.py"
 
@@ -231,3 +231,48 @@ def test_hook_writes_nothing(files):
     run_hook(read_event(big, tmp))
     run_hook(bash_event("cat big.py", tmp))
     assert sorted(os.listdir(tmp)) == before
+
+
+# ---------------------------------------------------------------- review round 1 (Codex, PR #45)
+
+def test_file_past_the_scan_limit_with_few_lines_passes(tmp_path, monkeypatch):
+    """A scan that stops early gives a lower bound; a lower bound under the limit proves nothing."""
+    guard = load_module("read_guard", "hooks/read_guard.py")
+    monkeypatch.setattr(guard, "SCAN_BYTES", 1024)
+    one_line = tmp_path / "wide.txt"
+    one_line.write_text("x" * 5000, encoding="utf-8")
+    assert guard.check_read({"file_path": str(one_line)}, str(tmp_path), 350) is None
+    many = tmp_path / "many.txt"
+    many.write_text("a\n" * 5000, encoding="utf-8")        # 512 lines seen in the first 1 KB
+    finding = guard.check_read({"file_path": str(many)}, str(tmp_path), 350)
+    assert finding is not None and not finding.info.complete
+    assert "more than" in guard.reason(finding, 350)
+
+
+@pytest.mark.parametrize("command", [
+    "echo ok # ; cat big.py",
+    "echo ok # cat big.py",
+    "true # && head -n 900 big.py",
+])
+def test_bash_comments_are_not_commands(files, command):
+    tmp, _, _ = files
+    assert decision(run_hook(bash_event(command, tmp))) is None
+
+
+def test_hash_inside_a_quoted_file_name_is_still_read(files):
+    tmp, big, _ = files
+    big.rename(tmp / "big#1.py")
+    assert denied(run_hook(bash_event("cat 'big#1.py'", tmp)))
+
+
+@pytest.mark.parametrize("command", [
+    "cd sub > /dev/null; cat small.py",
+    "cd sub 2>/dev/null && cat small.py",
+    "pushd sub; cat small.py",
+    "(cd sub); cd sub; cat small.py",
+])
+def test_a_skipped_directory_change_forgets_the_directory(tmp_path, command):
+    (tmp_path / "small.py").write_text("x\n" * 1000, encoding="utf-8")   # big in the old folder
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "small.py").write_text("x\n", encoding="utf-8")
+    assert decision(run_hook(bash_event(command, tmp_path))) is None

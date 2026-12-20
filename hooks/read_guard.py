@@ -45,6 +45,7 @@ SNIFF_BYTES = 8192
 SKIP_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".pdf", ".ipynb"}
 READERS = {"cat", "nl", "less", "more", "bat", "batcat", "head", "tail"}
 SEPARATORS = {";", "&&", "||", "&"}
+DIR_CHANGERS = {"cd", "pushd", "popd"}
 UNSAFE = set("$`*?[{")         # a word with one of these is expanded by the shell: cannot judge it
 
 HERE = Path(__file__).resolve().parent
@@ -137,11 +138,9 @@ def check_read(tool_input, cwd, limit):
     start = offset if isinstance(offset, int) and not isinstance(offset, bool) and offset > 1 else 1
     remaining = max(info.lines - (start - 1), 0)
     cap = asked if isinstance(asked, int) and not isinstance(asked, bool) and asked > 0 else READ_TOOL_LINES
-    printed = min(remaining, cap)
-    if printed <= limit and info.complete:
+    printed = min(remaining, cap)       # a lower bound when the scan stopped early
+    if printed <= limit:
         return None
-    if not info.complete:
-        printed = cap
     return Finding("Read", info, printed, numbered=True)
 
 
@@ -158,7 +157,7 @@ class Finding:
 def _segments(line):
     lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
-    lexer.commenters = ""
+    lexer.commenters = "#"          # an unquoted # starts a comment, as in Bash
     segment = []
     for token in lexer:
         if token in SEPARATORS:
@@ -253,8 +252,13 @@ def check_bash(tool_input, cwd, limit):
             if not words:
                 continue
             if any(not w[:1].isalnum() and w[:1] not in "-+./_~" for w in words):
+                if DIR_CHANGERS & {os.path.basename(w) for w in words}:
+                    here = None         # a skipped cd may still move the shell
                 continue                # | > < ( ) and the like: piped, redirected, a subshell
             program = os.path.basename(words[0])
+            if program in ("pushd", "popd"):
+                here = None
+                continue
             if program == "cd":
                 target = words[1] if len(words) > 1 else "~"
                 if UNSAFE & set(target) or target == "-" or here is None:
@@ -299,7 +303,7 @@ def reason(finding, limit):
     about = f" (about {tokens // 1000:,}k tokens)" if info.complete and tokens >= 1000 else ""
     lines = [
         f"Ideal-Umbrella read guard: {info.path} has {size} lines, and {what} would put "
-        f"{finding.printed:,} of them{about} into the context, where every later call pays for "
+        f"{'' if info.complete else 'at least '}{finding.printed:,} of them{about} into the context, where every later call pays for "
         f"them again. The limit is {limit} lines per call. Instead:",
     ]
     if key_is_set() and BULK_READ.is_file():
