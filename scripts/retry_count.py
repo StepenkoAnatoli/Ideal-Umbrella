@@ -8,7 +8,9 @@ call is a "retry past the limit" when the same command had already failed N time
 (default 3) with nothing changed in between, so the retry guard would have denied it. The
 replay goes line by line in transcript order, so each call is judged only on the results
 written before it, with the same read window and call limit as the hook; each subagent's
-lines are replayed on their own.
+lines are replayed on their own. A resumed session's transcript can repeat the lines of the
+one it continues: a line whose uuid was already read is replayed again, so later calls are
+judged with that history, but its calls are counted once.
 
 The commands retried most are listed by a short hash and the name of the program they run,
 never by their text, since a command can hold a password or a token. --hash-only leaves the
@@ -49,7 +51,7 @@ def transcripts(folder, problems):
     return found
 
 
-def replay(guard, lines, limit):
+def replay(guard, lines, limit, seen=None):
     """(bash calls, Counter of command -> retries past the limit) for one transcript, given as
     raw lines in order. Each Bash call is judged the way the hook judges it when Claude asks
     for it, with the message that holds the call already written: on that whole message
@@ -58,7 +60,9 @@ def replay(guard, lines, limit):
     and its last guard.MAX_CALLS calls, finding the call by its tool_use id. If Claude Code
     ran the hook before writing the message, the hook would see fewer pending calls and could
     deny more, never less, so this count is a lower bound. Memory and time grow with the
-    transcript's length, not its square."""
+    transcript's length, not its square. `seen` holds the uuids of lines already counted (in
+    another file); such a line is replayed but its calls are not counted again."""
+    seen = set() if seen is None else seen
     streams = {}
     bash, retries, offset = 0, Counter(), 0
     for raw in lines:
@@ -66,6 +70,10 @@ def replay(guard, lines, limit):
         entry = guard.parse(raw)
         if entry is None:
             continue
+        uuid = entry.get("uuid")
+        repeat = isinstance(uuid, str) and bool(uuid) and uuid in seen
+        if isinstance(uuid, str) and uuid:
+            seen.add(uuid)
         owners = []
         if guard.belongs(entry, None):
             owners.append(None)
@@ -76,7 +84,7 @@ def replay(guard, lines, limit):
         for owner in owners:
             stream = streams.setdefault(owner, guard.Stream())
             for call in stream.feed(entry, offset - len(raw)):
-                if call["name"] != "Bash" or call["key"] is None:
+                if repeat or call["name"] != "Bash" or call["key"] is None:
                     continue
                 bash += 1
                 count, valve = guard.failed_streak(stream.calls, call["key"], current=call["id"],
@@ -92,9 +100,9 @@ def read_lines(path):
         yield from f
 
 
-def count_file(guard, path, limit):
+def count_file(guard, path, limit, seen=None):
     """(bash calls, Counter of command -> retries past the limit) for one transcript."""
-    return replay(guard, read_lines(path), limit)
+    return replay(guard, read_lines(path), limit, seen)
 
 
 def command_id(command, hash_only=False):
@@ -174,12 +182,15 @@ def main(argv=None):
         if not found:
             problems.append(f"no transcripts (*.jsonl) in {folder}")
         files.extend(found)
-    bash, commands = 0, Counter()
+    bash, commands, seen = 0, Counter(), set()
     for path in files:
         try:
-            b, c = count_file(guard, path, limit)
+            b, c = count_file(guard, path, limit, seen)
         except OSError as e:
             problems.append(f"cannot read {path}: {e.strerror or e}")
+            continue
+        except Exception as e:  # a transcript is untrusted input: name it, go on to the next
+            problems.append(f"cannot replay {path}: {type(e).__name__}")
             continue
         bash += b
         commands.update(c)

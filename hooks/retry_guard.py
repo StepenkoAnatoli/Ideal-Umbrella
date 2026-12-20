@@ -52,6 +52,7 @@ import io
 import json
 import os
 import re
+import shlex
 import sys
 import traceback
 
@@ -198,7 +199,8 @@ class Stream:
             if block.get("type") == "tool_use" and isinstance(block.get("name"), str):
                 started.append(self._start(block, offset))
             elif block.get("type") == "tool_result":
-                call = self.by_id.get(block.get("tool_use_id"))
+                tid = block.get("tool_use_id")
+                call = self.by_id.get(tid) if isinstance(tid, str) else None
                 if call is not None:
                     text = _result_text(block.get("content"))
                     call["done"] = True
@@ -243,8 +245,11 @@ def failed_streak(calls, key, current=None, since=None, limit=None):
     edit running beside the command, or an earlier run of the same command), so the count
     stops there and that is no reason to deny. Without `current` a pending run of `key`
     cannot be told from the call itself (the hook may run before or after its message is
-    written), so it stops the count too: the guard fails open."""
-    count = 0
+    written), so it stops the count too: the guard fails open. Once `limit` failures are
+    counted, the older calls in the window are still looked at for such a pending call (a
+    command started before the failures may still be running), and one found there makes
+    the count 0."""
+    count, counting = 0, True
     for call in reversed(calls):
         if since is not None and call["offset"] <= since:
             break
@@ -254,7 +259,9 @@ def failed_streak(calls, key, current=None, since=None, limit=None):
                 continue
             if name in READ_ONLY_TOOLS:
                 continue
-            break
+            return (count if counting else 0), False
+        if not counting:
+            continue
         if name in READ_ONLY_TOOLS or call["sibling"]:
             continue
         if name != "Bash" or call["key"] != key or not call["error"]:
@@ -263,7 +270,7 @@ def failed_streak(calls, key, current=None, since=None, limit=None):
             return count, count == 0
         count += 1
         if limit is not None and count >= limit:
-            break
+            counting = False
     return count, False
 
 
@@ -295,11 +302,19 @@ def handle(data):
 def hook_config():
     """The hook entry for settings.json, running this file with the current Python."""
     script = os.path.realpath(os.path.abspath(__file__))
-    if '"' in script or '"' in sys.executable:
-        raise ValueError("a path holds a double quote; write the hook command by hand")
+    paths = (sys.executable, script)
+    if os.name == "nt":
+        # Claude Code runs hooks with bash on Windows too, and inside double quotes bash still
+        # expands $name and `cmd` and halves a \\; a Windows path cannot hold a double quote.
+        if any(c in p for p in paths for c in ('"', "$", "`", "\\\\")):
+            raise ValueError("a path holds \", $, ` or \\\\, which the shell would change; "
+                             "write the hook command by hand")
+        command = '"{}" -I "{}"'.format(*paths)
+    else:
+        command = "{} -I {}".format(*map(shlex.quote, paths))
     entry = {"matcher": "Bash", "hooks": [{
         "type": "command",
-        "command": f'"{sys.executable}" -I "{script}"',
+        "command": command,
         "timeout": 10,
     }]}
     return {"hooks": {"PreToolUse": [entry]}}

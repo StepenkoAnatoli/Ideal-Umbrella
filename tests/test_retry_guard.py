@@ -549,3 +549,94 @@ def test_hash_only_leaves_the_program_out(tmp_path):
     out = count(str(project), "--hash-only").stdout
     assert "deploy" not in out and "    1  " in out
     assert count(str(project), "--hash-only", "--show-commands").returncode == 2
+
+
+# Review round 4 on PR #47 (Codex)
+
+def test_an_older_pending_call_stops_the_deny_even_past_the_streak(guard, t):
+    # A command started before the three failures may still change what make reads.
+    slow = t.call("Bash", {"command": "sleep 30; touch fixed"}, result=None)
+    for _ in range(3):
+        t.bash("make")
+    assert ask(guard, t, "make")
+    mine = t.call("Bash", {"command": "make"}, result=None)
+    assert ask(guard, t, "make", tool_use_id=mine)
+    t.call("Read", {"x": 1}, result=None)          # a pending read changes nothing
+    t.result(slow, None, "ok")
+    assert not ask(guard, t, "make", tool_use_id=mine)
+    t.result(mine, True, "Exit code 1")
+    edit = t.call("Edit", {"x": 1}, result=None)
+    for _ in range(3):
+        t.bash("make")
+    assert ask(guard, t, "make")
+    t.result(edit, None, "ok")
+    assert not ask(guard, t, "make")
+
+
+def test_a_result_with_an_odd_id_is_skipped(guard, t):
+    for _ in range(3):
+        t.bash("make")
+    for odd in ([], {}, 7, None):
+        t._write({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": odd, "content": "x"}]}})
+    assert not ask(guard, t, "make")
+
+
+def test_retry_count_survives_an_odd_result_id(tmp_path):
+    project = tmp_path / "p"
+    project.mkdir()
+    t = Transcript(project / "a.jsonl")
+    for _ in range(4):
+        t.bash("make")
+    t._write({"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": [], "content": "x"}]}})
+    done = count(str(project))
+    assert done.returncode == 0, done.stderr
+    assert "Bash calls: 4  retries after 3+ failures in a row: 1" in done.stdout
+
+
+def test_retry_count_counts_a_resumed_sessions_repeated_lines_once(tmp_path):
+    project = tmp_path / "p"
+    project.mkdir()
+    t = Transcript(project / "a.jsonl")
+    for _ in range(4):
+        t.bash("make")
+    lines = t.path.read_text(encoding="utf-8").splitlines()
+    with_ids = [json.dumps({"uuid": f"u{i}", **json.loads(line)}) for i, line in enumerate(lines)]
+    (project / "a.jsonl").write_text("\n".join(with_ids) + "\n", encoding="utf-8")
+    # The resumed file repeats the history, then fails make once more.
+    more = [json.dumps({"uuid": "n1", "type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "toolu_new", "name": "Bash", "input": {"command": "make"}}]}}),
+            json.dumps({"uuid": "n2", "type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "toolu_new", "is_error": True,
+                 "content": "Exit code 1"}]}})]
+    (project / "b.jsonl").write_text("\n".join(with_ids + more) + "\n", encoding="utf-8")
+    done = count(str(project))
+    assert done.returncode == 0, done.stderr
+    # 4 calls and 1 retry in a.jsonl; b.jsonl adds only its new call, judged with the history.
+    assert "Bash calls: 5  retries after 3+ failures in a row: 2" in done.stdout
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell quoting")
+def test_print_config_command_runs_from_a_path_the_shell_would_change(tmp_path):
+    import os
+    import shutil
+    odd = tmp_path / "check$TAG `true` $(true) it's"
+    (odd / "hooks").mkdir(parents=True)
+    shutil.copy(SCRIPT, odd / "hooks" / "retry_guard.py")
+    os.symlink(sys.executable, odd / "python")
+    done = subprocess.run([str(odd / "python"), "-I", str(odd / "hooks" / "retry_guard.py"),
+                           "--print-config"], capture_output=True, env=clean_env(), timeout=30)
+    assert done.returncode == 0, done.stderr
+    command = json.loads(done.stdout)["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    ran = subprocess.run(["sh", "-c", command + " --print-config"], capture_output=True,
+                         env=clean_env(), timeout=30)
+    assert ran.returncode == 0, ran.stderr
+    assert json.loads(ran.stdout) == json.loads(done.stdout)
+
+
+def test_print_config_refuses_paths_bash_would_change_on_windows(guard, monkeypatch):
+    monkeypatch.setattr(guard.os, "name", "nt")
+    monkeypatch.setattr(guard, "__file__", "C:\\Users\\a$b\\hooks\\retry_guard.py")
+    with pytest.raises(ValueError):
+        guard.hook_config()
