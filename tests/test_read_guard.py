@@ -368,3 +368,27 @@ def test_cd_dot_dot_through_a_link_is_logical(tmp_path):
 def test_compound_or_multi_line_commands_pass(files, command):
     tmp, _, _ = files
     assert decision(run_hook(bash_event(command, tmp))) is None
+
+
+# ---------------------------------------------------------------- review round 5 (Codex, PR #45)
+
+@pytest.mark.parametrize("command", [
+    "cd sub || cd fallback; cat small.py",
+    "cd fallback & cat small.py",
+    "false || cd sub/fallback; cat small.py",
+])
+def test_a_conditional_or_background_cd_is_not_followed(tmp_path, command):
+    (tmp_path / "sub" / "fallback").mkdir(parents=True)
+    (tmp_path / "sub" / "small.py").write_text("x\n", encoding="utf-8")
+    (tmp_path / "sub" / "fallback" / "small.py").write_text("x\n" * 1000, encoding="utf-8")
+    (tmp_path / "fallback").mkdir()
+    (tmp_path / "fallback" / "small.py").write_text("x\n" * 1000, encoding="utf-8")
+    start = tmp_path / "sub" if command.startswith("cd fallback") else tmp_path
+    assert decision(run_hook(bash_event(command, start))) is None
+
+
+def test_cd_then_and_still_follows_the_folder(files):
+    tmp, big, _ = files
+    (tmp / "sub").mkdir()
+    big.rename(tmp / "sub" / "big.py")
+    assert denied(run_hook(bash_event("cd sub && cat big.py", tmp)))

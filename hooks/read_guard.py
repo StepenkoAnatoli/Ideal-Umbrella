@@ -306,8 +306,14 @@ def check_bash(tool_input, cwd, limit):
     for line in lines:
         try:
             segments = list(_segments(line))
+            tokens = list(_tokens(line))
         except (ValueError, CompoundCommand):
             return None                 # an unclosed quote, or a compound command
+        ops = {value for kind, value, _ in tokens if kind == "op"}
+        moves = {os.path.basename(value) for kind, value, quoted in tokens
+                 if kind == "word" and not quoted} & DIR_CHANGERS
+        if moves and ops & {"||", "&"}:
+            return None                 # a cd that may not run, or runs in a background shell
         for pairs, odd in segments:
             while pairs and not pairs[0][1] and "=" in pairs[0][0] \
                     and pairs[0][0].split("=", 1)[0].isidentifier():
