@@ -134,6 +134,30 @@ Call get_usage and list every context category with its tokens.
 
 Expected: context categories include `cache_read`, `cache_creation`, `input`, `output` with totals reflecting the 250k compact window and reduced skill listing.
 
+## Retry guard (opt-in)
+
+`config/CLAUDE.md` asks Claude to stop after 3 failed attempts at one fix, but a rule is advice the model can skip. `hooks/retry_guard.py` makes it hold for shell commands: when exactly the same command has failed 3 times in a row with nothing changed in between, the next run is denied once, with a reason asking Claude to say what fails or to change something first. Each retry costs a full read of the context, so a stuck loop is one of the quickest ways to spend tokens for nothing.
+
+A run that worked, any other shell command, a file edit, a compaction or any other tool ends the streak; `Read`, `Grep`, `Glob`, `LS` and `TodoWrite` do not, since they change nothing, and neither does a command another Ideal-Umbrella guard denied, since it never ran. A call still running beside the command (an edit in the same batch, or another run of the same command) also ends it, because it may already have changed something. The hook tells its own call apart by the event's `tool_use_id`; when an event has none and a run of the same command is still pending, it cannot tell, so it lets the call through. A call started before the failures that is still running (a slow build in the background) also lets it through, since it may yet change what the command reads. Only the newest 200 tool calls are looked at. When Claude asks again right after a deny, the call goes through, so a command that really must repeat (waiting for a server) is never stuck. Subagents are counted on their own.
+
+It is not part of `config/install.py`. To turn it on, print the hook entry and merge it into `~/.claude/settings.json` (or a project's `.claude/settings.json`):
+
+```bash
+python -I hooks/retry_guard.py --print-config
+```
+
+The paths in the printed command are quoted for the shell, so a folder name with `$`, a backtick or a quote still works. On Windows, where Claude Code runs hooks with bash inside double quotes, a path holding `$`, a backtick or a leading `\\` is refused with a note to write the command by hand.
+
+`IDEAL_UMBRELLA_RETRY_LIMIT` sets the number of failures (default 3) and `IDEAL_UMBRELLA_RETRY_GUARD=off` turns it off. It keeps no state, starts no process and opens no network connection: it reads the event on stdin and the last 4 MB of the transcript, and writes only an error log, `~/.claude/ballast/retry_guard.log`. Any error lets the call through.
+
+To see whether it would help you, count the calls it would have asked about in your own transcripts (read-only):
+
+```bash
+python -I scripts/retry_count.py            # ~/.claude/projects; or name folders, and --limit N
+```
+
+It replays each transcript line by line, so a call is judged as the hook judges it: on its own message (the calls beside it in the same batch) and the lines before it, never a later result, with the hook's read window and call limit. It reads one line at a time. A resumed session's transcript can repeat the history of the one it continues; a line whose uuid was already read is replayed, so the next calls are judged with it, but counted once. A transcript that cannot be replayed is named on stderr and the others are still counted. It prints the number of transcripts and Bash calls, how many the guard would have denied, and the commands retried most, by a short hash and the program name only, because a command can hold a password or a token. `--hash-only` leaves the program name out too, for a report you pass on. `--show-commands` adds the command text with likely secrets masked; the masking is best effort, not a way to clean a transcript, so keep that output to yourself. No number is given here: it has not been run on real transcripts yet. The idea of watching for an agent stuck in a loop comes from gstack's runaway-stopper (MIT); no code was copied.
+
 ## Savings line
 
 The hook prints one line to you on every prompt, as a `systemMessage` that Claude Code shows and never sends to the model:
@@ -156,6 +180,24 @@ By hand: delete the three keys (`autoCompactWindow`, `skillListingBudgetFraction
 
 Thresholds can be tuned with `IDEAL_UMBRELLA_HANDOFF_AT` (default 150000; each of these takes a whole number in ASCII digits, and any other value is ignored with a warning) and `IDEAL_UMBRELLA_HANDOFF_STEP` (default 25000); `IDEAL_UMBRELLA_BASELINE` (unset by default) is the floor the savings line compares against; `IDEAL_UMBRELLA_TAIL_BYTES` (default 4 MB) sets how much of the transcript end the hook reads, and the floor is looked for within 4 times that from its start. Folder-level `.claude/settings.local.json` files override user settings.
 
+## Re-read guard (opt-in)
+
+`hooks/reread_guard.py` stops Claude from reading a file again when nothing has changed. It hashes the file just before and just after each `Read` and, when the two match, notes that SHA-256 for the session (a file that changed while it was read is not noted); when the same `Read` (same file, same `offset`, `limit` and `pages`, same subagent) comes again, the file still hashes the same and the transcript holds no compaction since, it denies the call once and tells Claude the earlier result is still current. A second identical `Read` goes through, so a result Claude no longer has (cleared tool results, a summary) is never out of reach. A file over 32 MB is never denied. The installer does not add it; to try it, print the hook entries and merge them into `~/.claude/settings.json` by hand:
+
+```bash
+python -I hooks/reread_guard.py --print-config
+```
+
+`IDEAL_UMBRELLA_REREAD_GUARD=off` turns it off without removing it. State goes to `~/.claude/ballast/state/reread-<session>.json` (or `IDEAL_UMBRELLA_STATE_DIR`), files older than 30 days are deleted, and errors go to `~/.claude/ballast/reread_guard.log` (or `IDEAL_UMBRELLA_REREAD_LOG`); the hook never blocks anything on its own error. Whether it pays off depends on how often your sessions re-read: `python -I scripts/top_waste.py ~/.claude/projects/<project-folder> 60` prints an "unchanged re-reads" line with the count and characters. The idea comes from [Squeez](https://github.com/claudioemmanuel/squeez) (Apache-2.0) and [token-optimizer-mcp](https://github.com/ooples/token-optimizer-mcp) (MIT); no code was copied. It has not been measured on real transcripts yet.
+
+## MCP servers you never call
+
+```bash
+python -I scripts/mcp_usage.py ~/.claude/projects/<project-folder> --project /path/to/repo
+```
+
+Every MCP server you configure loads its tool list into each session. The script reads `~/.claude.json` (or `CLAUDE_CONFIG_DIR/.claude.json`; `--claude-json` for another file) for user and local servers and each `--project` folder's `.mcp.json` for project servers, counts the `mcp__<server>__` calls in the transcripts, and lists the servers that were never called, with `claude mcp remove <name> --scope <scope>` for each. Servers that were called but are not in those files (a plugin, a claude.ai connector, the app) are listed apart, since the command cannot remove them. The idea comes from [Skills Janitor](https://github.com/khendzel/skills-janitor) (MIT); no code was copied.
+
 ## What did not work
 
 - **Invented machine-only language**: Glyphs and emoji cost more tokens than English words; gzip+base64 costs 2.8x prose. Terse English is ~0.5x prose and lossless. Hebrew costs 1.4x-3.3x English for the same content.
@@ -176,10 +218,10 @@ Thresholds can be tuned with `IDEAL_UMBRELLA_HANDOFF_AT` (default 150000; each o
 - `config/` - settings snippet (`user-settings.json`, `repo-settings.json`), `CLAUDE.md` rule, learnings template (`learnings.md`), cloud setup script (`cloud-setup.sh`), repo installer (`add_to_repo.py`), user installer and undo (`install.py`, `uninstall.py`), token calibration (`verify-tokens.py`)
 - `notes/` - this repo's `learnings.md` (Keyline; what the code cannot tell the next session)
 - `.claude/settings.json` - this repo's cloud settings (the hook runs only in cloud sessions)
-- `hooks/` - the long-chat hand-off reminder and the savings line (stdlib Python)
+- `hooks/` - the long-chat hand-off reminder and the savings line (stdlib Python); `hooks/reread_guard.py`, the opt-in re-read guard (see [Re-read guard](#re-read-guard-opt-in))
 - `keyline/` - Keyline note format: fact checker, lint, PostToolUse hook, tests (`python -I keyline/tests/run_tests.py`, needs `tiktoken`)
 - `research/` - the full progress log, the 13-agent panel results, and the resume point for the PR clean-up (`pr-cleanup-progress.md`), and the Trail-Code floor measurement (`trail-code-floor-2026-10-26.md`: +1,900 tokens per fresh session, not adopted)
-- `scripts/` - measurement scripts (token counts, transcript breakdowns). `lint_validate.py` and `plugin_cost.py` take their input folder as an argument (defaults: the folder holding this repo, and the Claude app folder for your OS or `CLAUDE_APP_DIR`). `lint_validate.py` does not follow folder links or enter hidden folders and `node_modules`, and stops at 400 files. `unused_tools.py` counts tool calls in transcripts and flags denied tools that were used; it exits with an error when the folder is missing, holds no transcripts, or holds a transcript or folder it cannot read (`usage_breakdown.py` does the same; `keyline/measure.py` names each file or folder it cannot read). `unused_tools.py` compares `permissions.deny` entries with tool names exactly, so a pattern entry (`mcp__server`, `Tool(pattern)`) always shows 0 calls; the shipped deny list holds plain names only. The transcript scripts count a line whose `uuid` was already read once, so a resumed session that repeats earlier history is not counted twice; `usage_breakdown.py` takes the largest count of each usage field across the streamed lines of one response. `ttl_whatif.py` prices the cache part of the bill with the real TTL and with a 5-minute TTL and lists cache busts; `top_waste.py` ranks tool results by tool, buckets shell result sizes and lists repeated shell commands; `skill_bill.py` gives each skill's always-on listing cost and per-use cost (tiktoken proxy) flags a `model` override and a user-only skill (`disable-model-invocation: true`, no always-on cost; per the skills docs its description stays out of context); all three read transcripts or skill folders and change nothing. `ledger.py` appends a measurement to `research/measurements.jsonl` (run by hand; nothing runs it for you).
+- `scripts/` - measurement scripts (token counts, transcript breakdowns). `lint_validate.py` and `plugin_cost.py` take their input folder as an argument (defaults: the folder holding this repo, and the Claude app folder for your OS or `CLAUDE_APP_DIR`). `lint_validate.py` does not follow folder links or enter hidden folders and `node_modules`, and stops at 400 files. `unused_tools.py` counts tool calls in transcripts and flags denied tools that were used; it exits with an error when the folder is missing, holds no transcripts, or holds a transcript or folder it cannot read (`usage_breakdown.py` does the same; `keyline/measure.py` names each file or folder it cannot read). `unused_tools.py` compares `permissions.deny` entries with tool names exactly, so a pattern entry (`mcp__server`, `Tool(pattern)`) always shows 0 calls; the shipped deny list holds plain names only. The transcript scripts count a line whose `uuid` was already read once, so a resumed session that repeats earlier history is not counted twice; `usage_breakdown.py` takes the largest count of each usage field across the streamed lines of one response. `ttl_whatif.py` prices the cache part of the bill with the real TTL and with a 5-minute TTL and lists cache busts; `top_waste.py` ranks tool results by tool, buckets shell result sizes, lists repeated shell commands and counts unchanged re-reads (the same `Read` arguments returning the same result with no compaction between); `skill_bill.py` gives each skill's always-on listing cost and per-use cost (tiktoken proxy) flags a `model` override and a user-only skill (`disable-model-invocation: true`, no always-on cost; per the skills docs its description stays out of context); all three read transcripts or skill folders and change nothing. `scripts/mcp_usage.py` lists the MCP servers in your Claude Code config and each folder's project config with how often transcripts called each one, and names the ones never called with the `claude mcp remove` command for each; it reads and changes nothing. `ledger.py` appends a measurement to `research/measurements.jsonl` (run by hand; nothing runs it for you).
 - `CONTRIBUTING.md`, `CLAUDE.md` and `.github/PULL_REQUEST_TEMPLATE.md` - the rules every change follows, the short working rules a coding agent loads here, and the PR checklist
 - `tests/` - pytest coverage for the hook, installers, cost model and calibration path
 
