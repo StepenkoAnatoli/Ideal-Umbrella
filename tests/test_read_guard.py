@@ -243,7 +243,7 @@ def test_file_past_the_scan_limit_with_few_lines_passes(tmp_path, monkeypatch):
     one_line.write_text("x" * 5000, encoding="utf-8")
     assert guard.check_read({"file_path": str(one_line)}, str(tmp_path), 350) is None
     many = tmp_path / "many.txt"
-    many.write_text("a\n" * 5000, encoding="utf-8")        # 512 lines seen in the first 1 KB
+    many.write_bytes(b"a\n" * 5000)        # 512 lines in the first 1 KB (write_text adds \r on Windows)
     finding = guard.check_read({"file_path": str(many)}, str(tmp_path), 350)
     assert finding is not None and not finding.info.complete
     assert "more than" in guard.reason(finding, 350)
