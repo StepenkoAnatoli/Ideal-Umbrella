@@ -16,12 +16,13 @@ model may skip, a denied call is not (Spotify's "shunt" plugin, 2026-09, found t
 
 What passes untouched: a Read with a limit at or under the threshold, or one whose part
 (offset to the end) is short; a file that is missing, not a regular file, binary (a NUL in
-its first 8 KB), an image, a PDF or a notebook; a Bash command on more than one line or with
-a subshell, group, function, loop or if; one that pipes, redirects, uses
-$(...), backquotes, a backslash, a heredoc, a variable or a glob in a file name, or reads with
--c / --bytes or follows (-f), or gives nl, less, more or bat any option, or cat one other than
-the numbering and show-characters ones. Those are filtered or cannot be judged without running them.
-Quoted text and # comments are not commands: `echo ';' cat big.py` passes.
+its first 8 KB), an image, a PDF or a notebook. In Bash only two shapes are judged:
+`READER FILE...` and `cd DIR && READER FILE...`, with cat (options that still print every
+line only), nl, head, tail, less, more or bat and no option the guard does not know. Any
+other command passes: a list or condition (; || & `false && cat`), more than one cd, a
+wrapper (builtin, eval, source), a pipe or redirect, a script, $(...), backquotes, a
+backslash, a heredoc, or a variable or glob in a file name. Each of those can change
+whether the reader runs, where, or how much it prints, which only a shell could tell.
 
 It never blocks by mistake: any error (bad event JSON, a file it cannot read) ends with
 exit 0 and no output, which Claude Code takes as no decision. It reads stdin and the file
@@ -48,8 +49,6 @@ SNIFF_BYTES = 8192
 SKIP_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".pdf", ".ipynb"}
 READERS = {"cat", "nl", "less", "more", "bat", "batcat", "head", "tail"}
 SEPARATORS = {";", "&&", "||", "&"}
-DIR_CHANGERS = {"cd", "pushd", "popd"}
-FOLDER_WRAPPERS = {"builtin", "command", "eval", "source", ".", "exec"}
 UNSAFE = set("$`*?[{")         # a word with one of these is expanded by the shell: cannot judge it
 
 HERE = Path(__file__).resolve().parent
@@ -295,76 +294,76 @@ def _printed_by(program, args):
     return files, how
 
 
+def _simple(pairs):
+    """The words of a plain command, with FOO=1 prefixes dropped, or None when it holds
+    something the shell gives meaning to (! { }), or when it is empty."""
+    while pairs and not pairs[0][1] and "=" in pairs[0][0] \
+            and pairs[0][0].split("=", 1)[0].isidentifier():
+        pairs = pairs[1:]
+    if not pairs or any(not quoted and value[:1] in "!{}" for value, quoted in pairs):
+        return None
+    return [value for value, _ in pairs]
+
+
 def check_bash(tool_input, cwd, limit):
+    """Judge only two shapes, whose reader is sure to run in a folder the guard knows:
+    `READER ARGS` and `cd DIR && READER ARGS`. Everything else passes: a list or a
+    condition (`;`, `||`, `&`, `false && cat`), more than one cd, a wrapper (builtin,
+    eval, source), a pipe or redirect, a script. Each of those can change whether the
+    reader runs or where, which only a shell could tell."""
     command = str(tool_input.get("command", ""))
     if "`" in command or "$(" in command or "\\" in command or "<<" in command:
         return None                     # substitution, escapes, heredocs: cannot judge without a shell
     lines = [line for line in command.splitlines() if line.strip()]
     if len(lines) != 1:
         return None                     # a script: function bodies, loops, quotes across lines
+    try:
+        segments = list(_segments(lines[0]))
+        separators = [value for kind, value, _ in _tokens(lines[0])
+                      if kind == "op" and value in SEPARATORS]
+    except (ValueError, CompoundCommand):
+        return None                     # an unclosed quote, or a compound command
+    if any(odd for _, odd in segments):
+        return None                     # | > < and the like: piped or redirected
     here = cwd
+    if len(segments) == 2 and separators == ["&&"]:
+        first = _simple(segments[0][0])
+        if not first or first[0] != "cd" or len(first) != 2:
+            return None
+        target = os.path.expanduser(first[1])
+        if UNSAFE & set(target) or target.startswith("-") or not here and not os.path.isabs(target):
+            return None
+        # Bash's default cd -L resolves .. in the path text before following links
+        here = os.path.normpath(os.path.join(here or "", target))
+        if not os.path.isdir(here):
+            return None                 # cd fails, and && keeps the reader from running
+    elif len(segments) != 1:
+        return None
+    words = _simple(segments[-1][0])
+    if not words:
+        return None
+    program = os.path.basename(words[0])
+    if program not in READERS:
+        return None
+    parsed = _printed_by(program, words[1:])
+    if parsed is None:
+        return None
+    files, how = parsed
     worst = None
-    for line in lines:
-        try:
-            segments = list(_segments(line))
-            tokens = list(_tokens(line))
-        except (ValueError, CompoundCommand):
-            return None                 # an unclosed quote, or a compound command
-        ops = {value for kind, value, _ in tokens if kind == "op"}
-        moves = {os.path.basename(value) for kind, value, quoted in tokens
-                 if kind == "word" and not quoted} & DIR_CHANGERS
-        if moves and ops & {"||", "&"}:
-            return None                 # a cd that may not run, or runs in a background shell
-        for pairs, odd in segments:
-            while pairs and not pairs[0][1] and "=" in pairs[0][0] \
-                    and pairs[0][0].split("=", 1)[0].isidentifier():
-                pairs = pairs[1:]       # FOO=1 cat file
-            if not pairs:
+    for name in files:
+        if UNSAFE & set(name):
+            continue
+        path = Path(os.path.expanduser(name))
+        if not path.is_absolute():
+            if not here:
                 continue
-            words = [value for value, _ in pairs]
-            odd = odd or any(not quoted and value[:1] in "!{}" for value, quoted in pairs)
-            if odd:
-                bare = {os.path.basename(value) for value, quoted in pairs if value and not quoted}
-                if DIR_CHANGERS & bare:
-                    here = None         # a skipped cd may still move the shell
-                continue                # | > < ( ) and the like: piped, redirected, a subshell
-            program = os.path.basename(words[0])
-            if program in ("pushd", "popd") or program in FOLDER_WRAPPERS \
-                    or DIR_CHANGERS & {os.path.basename(w) for w in words[1:]}:
-                here = None             # builtin cd, eval 'cd x', source a script: may move
-                continue
-            if program == "cd":
-                target = words[1] if len(words) > 1 else "~"
-                target = os.path.expanduser(target)
-                if UNSAFE & set(target) or target == "-" or (here is None and not os.path.isabs(target)):
-                    here = None
-                else:
-                    # Bash's default cd -L resolves .. in the path text before following links;
-                    # an absolute target sets the folder again even after an unknown one
-                    here = os.path.normpath(os.path.join(here or "", target))
-                    if not os.path.isdir(here):
-                        here = None     # cd fails and the shell stays where it was
-                continue
-            if program not in READERS:
-                continue
-            parsed = _printed_by(program, words[1:])
-            if parsed is None:
-                continue
-            files, how = parsed
-            for name in files:
-                if UNSAFE & set(name):
-                    continue
-                path = Path(os.path.expanduser(name))
-                if not path.is_absolute():
-                    if here is None:
-                        continue
-                    path = Path(here) / path
-                info = inspect(path)
-                if info is None:
-                    continue
-                printed = how(info)
-                if printed > limit and (worst is None or printed > worst.printed):
-                    worst = Finding(program, info, printed, numbered=program == "nl")
+            path = Path(here) / path
+        info = inspect(path)
+        if info is None:
+            continue
+        printed = how(info)
+        if printed > limit and (worst is None or printed > worst.printed):
+            worst = Finding(program, info, printed, numbered=program == "nl")
     return worst
 
 

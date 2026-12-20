@@ -159,8 +159,7 @@ def test_reason_mentions_bulk_read_only_with_a_key(files):
     "tail -n +2 big.py",
     "head -n -10 big.py",
     "less big.py",
-    "cd /tmp && cd {tmp} && cat big.py",
-    "echo hi; cat big.py",
+    "cd {tmp} && cat big.py",
     "FOO=1 cat big.py",
     "cat {tmp}/big.py",
     "cat 'big.py'",
@@ -303,8 +302,8 @@ def test_heredoc_bodies_are_not_commands(files, command):
 
 @pytest.mark.parametrize("command", [
     'cat "big.py"',
-    "echo ';'; cat big.py",
-    "echo done && cat 'big.py'",
+    "cat 'big.py' 'small.py'",
+    "cd . && cat \"big.py\"",
 ])
 def test_quoting_does_not_hide_a_real_read(files, command):
     tmp, _, _ = files
@@ -351,8 +350,8 @@ def test_cd_dot_dot_through_a_link_is_logical(tmp_path):
     (work / "small.py").write_text("x\n", encoding="utf-8")
     (other / "small.py").write_text("x\n" * 1000, encoding="utf-8")
     link_or_skip(work / "link", other / "sub", target_is_directory=True)
-    assert decision(run_hook(bash_event("cd link; cd ..; cat small.py", work))) is None
-    assert denied(run_hook(bash_event("cd link; cd ../../other; cat small.py", work)))
+    assert decision(run_hook(bash_event("cd link/.. && cat small.py", work))) is None
+    assert denied(run_hook(bash_event("cd link/../../other && cat small.py", work)))
 
 
 @pytest.mark.parametrize("command", [
@@ -394,10 +393,27 @@ def test_cd_then_and_still_follows_the_folder(files):
     assert denied(run_hook(bash_event("cd sub && cat big.py", tmp)))
 
 
-def test_an_absolute_cd_after_an_unknown_folder_is_followed(files):
+def test_an_absolute_cd_is_followed(files):
     tmp, _, _ = files
-    command = f"cd /no/such/folder; cd {tmp.as_posix()} && cat big.py"
-    assert denied(run_hook(bash_event(command, tmp)))
+    assert denied(run_hook(bash_event(f"cd {tmp.as_posix()} && cat big.py", tmp / "nowhere")))
+    assert decision(run_hook(bash_event("cd /no/such/folder && cat big.py", tmp))) is None
+
+
+# ---------------------------------------------------------------- review round 7 (Codex, PR #45)
+
+@pytest.mark.parametrize("command", [
+    "false && cat big.py",
+    "true || cat big.py",
+    "echo hi; cat big.py",
+    "cd /tmp && cd {tmp} && cat big.py",
+    "source ./go.sh > /dev/null; cat big.py",
+    "eval 'cd sub' > /dev/null; cat big.py",
+    "cd -P . && cat big.py",
+    "cat big.py & wait",
+])
+def test_only_a_bare_reader_or_cd_and_reader_is_judged(files, command):
+    tmp, _, _ = files
+    assert decision(run_hook(bash_event(command.format(tmp=tmp.as_posix()), tmp))) is None
 
 
 # ---------------------------------------------------------------- review round 6 (Codex, PR #45)
