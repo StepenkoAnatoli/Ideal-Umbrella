@@ -20,7 +20,8 @@ its first 8 KB), an image, a PDF or a notebook. In Bash only two shapes are judg
 `READER FILE...` and `cd DIR && READER FILE...`, with cat (options that still print every
 line only), nl, head, tail, less, more or bat and no option the guard does not know. Any
 other command passes: a list or condition (; || & `false && cat`), more than one cd, a
-wrapper (builtin, eval, source), a pipe or redirect, a script, $(...), backquotes, a
+wrapper (builtin, eval, source), an assignment prefix (FOO=1), a cd that CDPATH may
+redirect, a quoted ~, a pipe or redirect, a script, $(...), backquotes, a
 backslash, a heredoc, or a variable or glob in a file name. Each of those can change
 whether the reader runs, where, or how much it prints, which only a shell could tell.
 
@@ -295,14 +296,22 @@ def _printed_by(program, args):
 
 
 def _simple(pairs):
-    """The words of a plain command, with FOO=1 prefixes dropped, or None when it holds
-    something the shell gives meaning to (! { }), or when it is empty."""
-    while pairs and not pairs[0][1] and "=" in pairs[0][0] \
+    """The (value, quoted) words of a plain command, or None when it is empty, starts with
+    an assignment (CDPATH=... or LANG=... can change what runs) or holds ! { }."""
+    if not pairs or not pairs[0][1] and "=" in pairs[0][0] \
             and pairs[0][0].split("=", 1)[0].isidentifier():
-        pairs = pairs[1:]
-    if not pairs or any(not quoted and value[:1] in "!{}" for value, quoted in pairs):
         return None
-    return [value for value, _ in pairs]
+    if any(not quoted and value[:1] in "!{}" for value, quoted in pairs):
+        return None
+    return pairs
+
+
+def _path(value, quoted):
+    """A word as the path the shell opens: a bare ~ is the home folder, a quoted one is
+    literal; None when quoting makes it unclear (~ inside a partly quoted word)."""
+    if not quoted:
+        return os.path.expanduser(value)
+    return None if "~" in value else value
 
 
 def check_bash(tool_input, cwd, limit):
@@ -328,20 +337,25 @@ def check_bash(tool_input, cwd, limit):
     here = cwd
     if len(segments) == 2 and separators == ["&&"]:
         first = _simple(segments[0][0])
-        if not first or first[0] != "cd" or len(first) != 2:
+        if not first or first[0] != ("cd", False) or len(first) != 2:
             return None
-        target = os.path.expanduser(first[1])
-        if UNSAFE & set(target) or target.startswith("-") or not here and not os.path.isabs(target):
+        target = _path(*first[1])
+        if target is None or UNSAFE & set(target) or target.startswith("-") \
+                or not here and not os.path.isabs(target):
             return None
+        if os.environ.get("CDPATH") and not os.path.isabs(target) \
+                and target not in (".", "..") and not target.startswith(("./", "../")):
+            return None                 # cd searches CDPATH first
         # Bash's default cd -L resolves .. in the path text before following links
         here = os.path.normpath(os.path.join(here or "", target))
         if not os.path.isdir(here):
             return None                 # cd fails, and && keeps the reader from running
     elif len(segments) != 1:
         return None
-    words = _simple(segments[-1][0])
-    if not words:
+    pairs = _simple(segments[-1][0])
+    if not pairs:
         return None
+    words = [value for value, _ in pairs]
     program = os.path.basename(words[0])
     if program not in READERS:
         return None
@@ -349,11 +363,15 @@ def check_bash(tool_input, cwd, limit):
     if parsed is None:
         return None
     files, how = parsed
+    quoting = {}
+    for value, quoted in pairs[1:]:
+        quoting[value] = quoting.get(value, False) or quoted
     worst = None
     for name in files:
-        if UNSAFE & set(name):
+        literal = _path(name, quoting.get(name, False))
+        if literal is None or UNSAFE & set(literal):
             continue
-        path = Path(os.path.expanduser(name))
+        path = Path(literal)
         if not path.is_absolute():
             if not here:
                 continue

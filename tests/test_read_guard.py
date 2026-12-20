@@ -160,7 +160,6 @@ def test_reason_mentions_bulk_read_only_with_a_key(files):
     "head -n -10 big.py",
     "less big.py",
     "cd {tmp} && cat big.py",
-    "FOO=1 cat big.py",
     "cat {tmp}/big.py",
     "cat 'big.py'",
     "cat small.py big.py",
@@ -182,6 +181,7 @@ def test_bash_whole_reads_are_denied(files, command):
     "cat $FILE",
     "cat $(echo big.py)",
     "cat `echo big.py`",
+    "FOO=1 cat big.py",
     "grep -n line_5 big.py",
     "wc -l big.py",
     "sed -n 1,50p big.py",
@@ -431,3 +431,30 @@ def test_a_wrapped_or_hidden_cd_forgets_the_folder(tmp_path, command):
     (tmp_path / "sub" / "small.py").write_text("x\n", encoding="utf-8")
     (tmp_path / "go.sh").write_text("cd sub\n", encoding="utf-8")
     assert decision(run_hook(bash_event(command, tmp_path))) is None
+
+
+# ---------------------------------------------------------------- review round 8 (Codex, PR #45)
+
+def test_an_assignment_prefix_or_cdpath_passes(tmp_path):
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "data.txt").write_text("x\n" * 1000, encoding="utf-8")
+    other = tmp_path / "other" / "sub"
+    other.mkdir(parents=True)
+    (other / "data.txt").write_text("x\n", encoding="utf-8")
+    cdpath = (tmp_path / "other").as_posix()
+    assert decision(run_hook(bash_event(f"CDPATH={cdpath} cd sub && cat data.txt", tmp_path))) is None
+    assert decision(run_hook(bash_event("cd sub && cat data.txt", tmp_path), CDPATH=cdpath)) is None
+    assert denied(run_hook(bash_event("cd ./sub && cat data.txt", tmp_path), CDPATH=cdpath))
+    assert denied(run_hook(bash_event("cd sub && cat data.txt", tmp_path)))
+
+
+def test_a_quoted_tilde_is_not_the_home_folder(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "data.txt").write_text("x\n" * 1000, encoding="utf-8")
+    (tmp_path / "~").mkdir()
+    (tmp_path / "~" / "data.txt").write_text("x\n", encoding="utf-8")
+    env = {"HOME": str(home), "USERPROFILE": str(home)}
+    assert decision(run_hook(bash_event('cat "~/data.txt"', tmp_path), **env)) is None
+    assert decision(run_hook(bash_event("cd '~' && cat data.txt", tmp_path), **env)) is None
+    assert denied(run_hook(bash_event("cat ~/data.txt", tmp_path), **env))
