@@ -276,3 +276,36 @@ def test_a_skipped_directory_change_forgets_the_directory(tmp_path, command):
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "small.py").write_text("x\n", encoding="utf-8")
     assert decision(run_hook(bash_event(command, tmp_path))) is None
+
+
+# ---------------------------------------------------------------- review round 2 (Codex, PR #45)
+
+@pytest.mark.parametrize("command", [
+    "echo ';' cat big.py",
+    'echo "a && cat big.py"',
+    "echo \\; cat big.py",
+    "printf '%s\\n' '|' && echo 'x; cat big.py'",
+])
+def test_quoted_or_escaped_separators_are_text(files, command):
+    tmp, _, _ = files
+    assert decision(run_hook(bash_event(command, tmp))) is None
+
+
+@pytest.mark.parametrize("command", [
+    "cat <<'EOF' > /dev/null\ncat big.py\nEOF",
+    "cat <<EOF > notes.txt\ncat big.py\nEOF",
+    "python3 - <<-EOF\n\tcat big.py\n\tEOF",
+])
+def test_heredoc_bodies_are_not_commands(files, command):
+    tmp, _, _ = files
+    assert decision(run_hook(bash_event(command, tmp))) is None
+
+
+@pytest.mark.parametrize("command", [
+    'cat "big.py"',
+    "echo ';'; cat big.py",
+    "echo done && cat 'big.py'",
+])
+def test_quoting_does_not_hide_a_real_read(files, command):
+    tmp, _, _ = files
+    assert denied(run_hook(bash_event(command, tmp)))

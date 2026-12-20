@@ -17,8 +17,9 @@ model may skip, a denied call is not (Spotify's "shunt" plugin, 2026-09, found t
 What passes untouched: a Read with a limit at or under the threshold, or one whose part
 (offset to the end) is short; a file that is missing, not a regular file, binary (a NUL in
 its first 8 KB), an image, a PDF or a notebook; a Bash command that pipes, redirects, uses
-$(...), backquotes, a variable or a glob in a file name, or reads with -c / --bytes or
-follows (-f). Those are filtered or cannot be judged without running them.
+$(...), backquotes, a backslash, a heredoc, a variable or a glob in a file name, or reads with
+-c / --bytes or follows (-f). Those are filtered or cannot be judged without running them.
+Quoted text and # comments are not commands: `echo ';' cat big.py` passes.
 
 It never blocks by mistake: any error (bad event JSON, a file it cannot read) ends with
 exit 0 and no output, which Claude Code takes as no decision. It reads stdin and the file
@@ -154,8 +155,23 @@ class Finding:
         self.numbered = numbered
 
 
+QUOTES = "'\""
+OPERATOR_STARTS = "();<>|&"
+
+
+def _word(token):
+    """(value, quoted) for one raw token, or (None, False) for a mix of quoted and bare text."""
+    if len(token) >= 2 and token[0] in QUOTES and token[-1] == token[0] and token[0] not in token[1:-1]:
+        return token[1:-1], True
+    if any(q in token for q in QUOTES):
+        return None, False
+    return token, False
+
+
 def _segments(line):
-    lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+    """Commands of one line, each a list of (value, quoted). Tokens keep their quotes
+    (posix=False), so a quoted ';' or '&&' is text, not a separator."""
+    lexer = shlex.shlex(line, posix=False, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = "#"          # an unquoted # starts a comment, as in Bash
     segment = []
@@ -164,7 +180,7 @@ def _segments(line):
             yield segment
             segment = []
         else:
-            segment.append(token)
+            segment.append(_word(token))
     yield segment
 
 
@@ -236,8 +252,8 @@ def _printed_by(program, args):
 
 def check_bash(tool_input, cwd, limit):
     command = str(tool_input.get("command", ""))
-    if "`" in command or "$(" in command:
-        return None
+    if "`" in command or "$(" in command or "\\" in command or "<<" in command:
+        return None                     # substitution, escapes, heredocs: cannot judge without a shell
     here = cwd
     worst = None
     for line in command.splitlines():
@@ -245,14 +261,19 @@ def check_bash(tool_input, cwd, limit):
             segments = list(_segments(line))
         except ValueError:
             return None                 # an unclosed quote: the shell will refuse it anyway
-        for words in segments:
-            while words and "=" in words[0] and not words[0].startswith("=") \
-                    and words[0].split("=", 1)[0].isidentifier():
-                words = words[1:]       # FOO=1 cat file
-            if not words:
+        for pairs in segments:
+            while pairs and not pairs[0][1] and pairs[0][0] is not None and "=" in pairs[0][0] \
+                    and pairs[0][0].split("=", 1)[0].isidentifier():
+                pairs = pairs[1:]       # FOO=1 cat file
+            if not pairs:
                 continue
-            if any(not w[:1].isalnum() and w[:1] not in "-+./_~" for w in words):
-                if DIR_CHANGERS & {os.path.basename(w) for w in words}:
+            words = [value for value, _ in pairs]
+            odd = any(value is None or (not quoted and not value[:1].isalnum()
+                                        and value[:1] not in "-+./_~")
+                      for value, quoted in pairs)
+            if odd:
+                bare = {os.path.basename(value) for value, quoted in pairs if value and not quoted}
+                if DIR_CHANGERS & bare:
                     here = None         # a skipped cd may still move the shell
                 continue                # | > < ( ) and the like: piped, redirected, a subshell
             program = os.path.basename(words[0])

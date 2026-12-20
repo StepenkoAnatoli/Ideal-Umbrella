@@ -157,7 +157,7 @@ A file read whole stays in the context, and every later call of the session pays
 
 A rule in `CLAUDE.md` saying the same is advice the model may skip; a denied call is not. Spotify's "shunt" plugin found the same and reports about 90% fewer tokens on its Java monorepo; the code here is written from scratch, none of it is copied.
 
-What passes untouched: a Read with a `limit` of 350 or less, or one starting so near the end that the rest is short; a missing, binary, image, PDF or notebook file; a Bash command that pipes, redirects, uses `$(...)`, backquotes, a variable or a glob in a file name, or reads bytes (`-c`) or follows (`-f`). Any error lets the call through (exit 0, no output). The hook reads the event and the named file, writes nothing and opens no connection.
+What passes untouched: a Read with a `limit` of 350 or less, or one starting so near the end that the rest is short; a missing, binary, image, PDF or notebook file; a Bash command that pipes, redirects, uses `$(...)`, backquotes, a backslash, a heredoc, a variable or a glob in a file name, or reads bytes (`-c`) or follows (`-f`); quoted text and `#` comments are not read as commands. Any error lets the call through (exit 0, no output). The hook reads the event and the named file, writes nothing and opens no connection.
 
 It is not part of `config/install.py`, because the cheap-model half needs an API key and spends money. To turn it on, print the hook entry and add it to the `hooks` of `~/.claude/settings.json` or a repository's `.claude/settings.json`:
 
