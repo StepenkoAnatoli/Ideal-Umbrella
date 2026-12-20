@@ -309,3 +309,34 @@ def test_heredoc_bodies_are_not_commands(files, command):
 def test_quoting_does_not_hide_a_real_read(files, command):
     tmp, _, _ = files
     assert denied(run_hook(bash_event(command, tmp)))
+
+
+# ---------------------------------------------------------------- review round 3 (Codex, PR #45)
+
+@pytest.mark.parametrize("command", [
+    "cat -s blank.txt",
+    "cat --help big.py",
+    "cat --squeeze-blank big.py",
+    "nl -ba big.py",
+    "less -N big.py",
+    "bat --plain big.py",
+    "cat -z big.py",
+])
+def test_reader_options_it_does_not_know_pass(files, command):
+    tmp, _, _ = files
+    (tmp / "blank.txt").write_text("\n" * 1000, encoding="utf-8")
+    assert decision(run_hook(bash_event(command, tmp))) is None
+
+
+@pytest.mark.parametrize("command", ["cat -n big.py", "cat -nA big.py", "cat --number big.py", "cat -- big.py"])
+def test_reader_options_that_print_every_line_are_still_judged(files, command):
+    tmp, _, _ = files
+    assert denied(run_hook(bash_event(command, tmp)))
+
+
+def test_adjacent_quoted_and_bare_text_is_one_word(files):
+    tmp, big, _ = files
+    (tmp / "big.py.bak").write_text("one\n", encoding="utf-8")
+    assert decision(run_hook(bash_event('cat "big.py".bak', tmp))) is None
+    assert denied(run_hook(bash_event('cat "bi"g.py', tmp)))
+    assert denied(run_hook(bash_event("cat big'.py'", tmp)))

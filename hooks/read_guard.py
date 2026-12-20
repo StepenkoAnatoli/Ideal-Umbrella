@@ -18,7 +18,8 @@ What passes untouched: a Read with a limit at or under the threshold, or one who
 (offset to the end) is short; a file that is missing, not a regular file, binary (a NUL in
 its first 8 KB), an image, a PDF or a notebook; a Bash command that pipes, redirects, uses
 $(...), backquotes, a backslash, a heredoc, a variable or a glob in a file name, or reads with
--c / --bytes or follows (-f). Those are filtered or cannot be judged without running them.
+-c / --bytes or follows (-f), or gives nl, less, more or bat any option, or cat one other than
+the numbering and show-characters ones. Those are filtered or cannot be judged without running them.
 Quoted text and # comments are not commands: `echo ';' cat big.py` passes.
 
 It never blocks by mistake: any error (bad event JSON, a file it cannot read) ends with
@@ -155,33 +156,59 @@ class Finding:
         self.numbered = numbered
 
 
-QUOTES = "'\""
-OPERATOR_STARTS = "();<>|&"
+OPERATOR_CHARS = "();<>|&"
+CAT_FLAGS = set("nbAETvetu")       # cat options that still print every line
+CAT_LONG = {"--number", "--number-nonblank", "--show-all", "--show-ends", "--show-tabs",
+            "--show-nonprinting"}
 
 
-def _word(token):
-    """(value, quoted) for one raw token, or (None, False) for a mix of quoted and bare text."""
-    if len(token) >= 2 and token[0] in QUOTES and token[-1] == token[0] and token[0] not in token[1:-1]:
-        return token[1:-1], True
-    if any(q in token for q in QUOTES):
-        return None, False
-    return token, False
+def _tokens(line):
+    """Shell words and operators of one line, as Bash splits them: ("word", value, quoted) or
+    ("op", text, False). Quoted parts are literal and join the bare text next to them, so
+    `"big.py".bak` is one word. An unquoted # at a word start ends the line. The caller has
+    already refused backslashes, so quotes are the only escaping. ValueError: unclosed quote."""
+    i, n = 0, len(line)
+    while i < n:
+        c = line[i]
+        if c.isspace():
+            i += 1
+        elif c == "#":
+            return
+        elif c in OPERATOR_CHARS:
+            j = i
+            while j < n and line[j] in OPERATOR_CHARS:
+                j += 1
+            yield "op", line[i:j], False
+            i = j
+        else:
+            value, quoted = [], False
+            while i < n and not line[i].isspace() and line[i] not in OPERATOR_CHARS:
+                if line[i] in "'\"":
+                    close = line.find(line[i], i + 1)
+                    if close < 0:
+                        raise ValueError("unclosed quote")
+                    value.append(line[i + 1:close])
+                    quoted = True
+                    i = close + 1
+                else:
+                    value.append(line[i])
+                    i += 1
+            yield "word", "".join(value), quoted
 
 
 def _segments(line):
-    """Commands of one line, each a list of (value, quoted). Tokens keep their quotes
-    (posix=False), so a quoted ';' or '&&' is text, not a separator."""
-    lexer = shlex.shlex(line, posix=False, punctuation_chars=True)
-    lexer.whitespace_split = True
-    lexer.commenters = "#"          # an unquoted # starts a comment, as in Bash
-    segment = []
-    for token in lexer:
-        if token in SEPARATORS:
-            yield segment
-            segment = []
+    """Commands of one line, split at ; && || &: (words, odd), where words is a list of
+    (value, quoted) and odd means a pipe, redirect or subshell made the command unjudgeable."""
+    words, odd = [], False
+    for kind, value, quoted in _tokens(line):
+        if kind == "op" and value in SEPARATORS:
+            yield words, odd
+            words, odd = [], False
+        elif kind == "op":
+            odd = True
         else:
-            segment.append(_word(token))
-    yield segment
+            words.append((value, quoted))
+    yield words, odd
 
 
 def _count(value):
@@ -198,7 +225,8 @@ def _printed_by(program, args):
     i = 0
     while i < len(args):
         arg = args[i]
-        if after_dashes or not arg.startswith(("-", "+")) or arg in ("-", "+"):
+        if after_dashes or not arg.startswith("-") and not (program == "tail" and arg.startswith("+")) \
+                or arg == "+":
             if arg == "-":
                 return None             # stdin
             files.append(arg)
@@ -232,8 +260,11 @@ def _printed_by(program, args):
                     mode = ("first", _count(value))
                 else:
                     return None
-        elif program in ("bat", "batcat") and (arg.startswith("-r") or arg.startswith("--line-range")):
-            return None
+        elif program == "cat":
+            if arg not in CAT_LONG and not (arg[1:2] != "-" and set(arg[1:]) <= CAT_FLAGS):
+                return None             # -s squeezes lines, --help prints help: cannot judge
+        else:
+            return None                 # nl, less, more, bat with an option: cannot judge
         i += 1
     if program in ("head", "tail") and mode[0] == "all":
         mode = ("first", 10)
@@ -261,16 +292,14 @@ def check_bash(tool_input, cwd, limit):
             segments = list(_segments(line))
         except ValueError:
             return None                 # an unclosed quote: the shell will refuse it anyway
-        for pairs in segments:
-            while pairs and not pairs[0][1] and pairs[0][0] is not None and "=" in pairs[0][0] \
+        for pairs, odd in segments:
+            while pairs and not pairs[0][1] and "=" in pairs[0][0] \
                     and pairs[0][0].split("=", 1)[0].isidentifier():
                 pairs = pairs[1:]       # FOO=1 cat file
             if not pairs:
                 continue
             words = [value for value, _ in pairs]
-            odd = any(value is None or (not quoted and not value[:1].isalnum()
-                                        and value[:1] not in "-+./_~")
-                      for value, quoted in pairs)
+            odd = odd or any(not quoted and value[:1] in "!{}" for value, quoted in pairs)
             if odd:
                 bare = {os.path.basename(value) for value, quoted in pairs if value and not quoted}
                 if DIR_CHANGERS & bare:
