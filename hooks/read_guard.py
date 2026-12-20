@@ -333,11 +333,13 @@ def check_bash(tool_input, cwd, limit):
                 continue
             if program == "cd":
                 target = words[1] if len(words) > 1 else "~"
-                if UNSAFE & set(target) or target == "-" or here is None:
+                target = os.path.expanduser(target)
+                if UNSAFE & set(target) or target == "-" or (here is None and not os.path.isabs(target)):
                     here = None
                 else:
-                    # Bash's default cd -L resolves .. in the path text before following links
-                    here = os.path.normpath(os.path.join(here, os.path.expanduser(target)))
+                    # Bash's default cd -L resolves .. in the path text before following links;
+                    # an absolute target sets the folder again even after an unknown one
+                    here = os.path.normpath(os.path.join(here or "", target))
                     if not os.path.isdir(here):
                         here = None     # cd fails and the shell stays where it was
                 continue

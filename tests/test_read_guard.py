@@ -392,3 +392,9 @@ def test_cd_then_and_still_follows_the_folder(files):
     (tmp / "sub").mkdir()
     big.rename(tmp / "sub" / "big.py")
     assert denied(run_hook(bash_event("cd sub && cat big.py", tmp)))
+
+
+def test_an_absolute_cd_after_an_unknown_folder_is_followed(files):
+    tmp, _, _ = files
+    command = f"cd /no/such/folder; cd {tmp.as_posix()} && cat big.py"
+    assert denied(run_hook(bash_event(command, tmp)))
