@@ -398,3 +398,20 @@ def test_an_absolute_cd_after_an_unknown_folder_is_followed(files):
     tmp, _, _ = files
     command = f"cd /no/such/folder; cd {tmp.as_posix()} && cat big.py"
     assert denied(run_hook(bash_event(command, tmp)))
+
+
+# ---------------------------------------------------------------- review round 6 (Codex, PR #45)
+
+@pytest.mark.parametrize("command", [
+    "builtin cd sub; cat small.py",
+    "command cd sub; cat small.py",
+    "eval 'cd sub'; cat small.py",
+    "source ./go.sh; cat small.py",
+    ". ./go.sh; cat small.py",
+])
+def test_a_wrapped_or_hidden_cd_forgets_the_folder(tmp_path, command):
+    (tmp_path / "small.py").write_text("x\n" * 1000, encoding="utf-8")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "small.py").write_text("x\n", encoding="utf-8")
+    (tmp_path / "go.sh").write_text("cd sub\n", encoding="utf-8")
+    assert decision(run_hook(bash_event(command, tmp_path))) is None

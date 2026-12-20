@@ -49,6 +49,7 @@ SKIP_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".pdf
 READERS = {"cat", "nl", "less", "more", "bat", "batcat", "head", "tail"}
 SEPARATORS = {";", "&&", "||", "&"}
 DIR_CHANGERS = {"cd", "pushd", "popd"}
+FOLDER_WRAPPERS = {"builtin", "command", "eval", "source", ".", "exec"}
 UNSAFE = set("$`*?[{")         # a word with one of these is expanded by the shell: cannot judge it
 
 HERE = Path(__file__).resolve().parent
@@ -328,8 +329,9 @@ def check_bash(tool_input, cwd, limit):
                     here = None         # a skipped cd may still move the shell
                 continue                # | > < ( ) and the like: piped, redirected, a subshell
             program = os.path.basename(words[0])
-            if program in ("pushd", "popd"):
-                here = None
+            if program in ("pushd", "popd") or program in FOLDER_WRAPPERS \
+                    or DIR_CHANGERS & {os.path.basename(w) for w in words[1:]}:
+                here = None             # builtin cd, eval 'cd x', source a script: may move
                 continue
             if program == "cd":
                 target = words[1] if len(words) > 1 else "~"
