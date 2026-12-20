@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from conftest import ROOT, clean_env, load_module
+from conftest import ROOT, clean_env, link_or_skip, load_module
 
 HOOK = ROOT / "hooks" / "read_guard.py"
 
@@ -340,3 +340,31 @@ def test_adjacent_quoted_and_bare_text_is_one_word(files):
     assert decision(run_hook(bash_event('cat "big.py".bak', tmp))) is None
     assert denied(run_hook(bash_event('cat "bi"g.py', tmp)))
     assert denied(run_hook(bash_event("cat big'.py'", tmp)))
+
+
+# ---------------------------------------------------------------- review round 4 (Codex, PR #45)
+
+def test_cd_dot_dot_through_a_link_is_logical(tmp_path):
+    work, other = tmp_path / "work", tmp_path / "other"
+    (other / "sub").mkdir(parents=True)
+    work.mkdir()
+    (work / "small.py").write_text("x\n", encoding="utf-8")
+    (other / "small.py").write_text("x\n" * 1000, encoding="utf-8")
+    link_or_skip(work / "link", other / "sub", target_is_directory=True)
+    assert decision(run_hook(bash_event("cd link; cd ..; cat small.py", work))) is None
+    assert denied(run_hook(bash_event("cd link; cd ../../other; cat small.py", work)))
+
+
+@pytest.mark.parametrize("command", [
+    "f() {\ncat big.py\n}\necho done",
+    "function f {\ncat big.py\n}",
+    "if false; then\ncat big.py\nfi",
+    "for f in a; do cat big.py; done",
+    "while false; do cat big.py; done",
+    "(cat big.py)",
+    "{ cat big.py; } > /dev/null",
+    "echo a\ncat big.py",
+])
+def test_compound_or_multi_line_commands_pass(files, command):
+    tmp, _, _ = files
+    assert decision(run_hook(bash_event(command, tmp))) is None

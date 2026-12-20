@@ -16,7 +16,8 @@ model may skip, a denied call is not (Spotify's "shunt" plugin, 2026-09, found t
 
 What passes untouched: a Read with a limit at or under the threshold, or one whose part
 (offset to the end) is short; a file that is missing, not a regular file, binary (a NUL in
-its first 8 KB), an image, a PDF or a notebook; a Bash command that pipes, redirects, uses
+its first 8 KB), an image, a PDF or a notebook; a Bash command on more than one line or with
+a subshell, group, function, loop or if; one that pipes, redirects, uses
 $(...), backquotes, a backslash, a heredoc, a variable or a glob in a file name, or reads with
 -c / --bytes or follows (-f), or gives nl, less, more or bat any option, or cat one other than
 the numbering and show-characters ones. Those are filtered or cannot be judged without running them.
@@ -157,6 +158,8 @@ class Finding:
 
 
 OPERATOR_CHARS = "();<>|&"
+RESERVED = {"if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case",
+            "esac", "function", "select", "time", "coproc", "{", "}", "[[", "]]", "!"}
 CAT_FLAGS = set("nbAETvetu")       # cat options that still print every line
 CAT_LONG = {"--number", "--number-nonblank", "--show-all", "--show-ends", "--show-tabs",
             "--show-nonprinting"}
@@ -198,17 +201,27 @@ def _tokens(line):
 
 def _segments(line):
     """Commands of one line, split at ; && || &: (words, odd), where words is a list of
-    (value, quoted) and odd means a pipe, redirect or subshell made the command unjudgeable."""
+    (value, quoted) and odd means a pipe or redirect made the command unjudgeable.
+    CompoundCommand: a subshell, group, function, loop or test, whose commands may run
+    zero or many times, or in another directory."""
     words, odd = [], False
     for kind, value, quoted in _tokens(line):
+        if kind == "op" and ("(" in value or ")" in value):
+            raise CompoundCommand(value)
         if kind == "op" and value in SEPARATORS:
             yield words, odd
             words, odd = [], False
         elif kind == "op":
             odd = True
         else:
+            if not words and not quoted and value in RESERVED:
+                raise CompoundCommand(value)
             words.append((value, quoted))
     yield words, odd
+
+
+class CompoundCommand(Exception):
+    pass
 
 
 def _count(value):
@@ -285,13 +298,16 @@ def check_bash(tool_input, cwd, limit):
     command = str(tool_input.get("command", ""))
     if "`" in command or "$(" in command or "\\" in command or "<<" in command:
         return None                     # substitution, escapes, heredocs: cannot judge without a shell
+    lines = [line for line in command.splitlines() if line.strip()]
+    if len(lines) != 1:
+        return None                     # a script: function bodies, loops, quotes across lines
     here = cwd
     worst = None
-    for line in command.splitlines():
+    for line in lines:
         try:
             segments = list(_segments(line))
-        except ValueError:
-            return None                 # an unclosed quote: the shell will refuse it anyway
+        except (ValueError, CompoundCommand):
+            return None                 # an unclosed quote, or a compound command
         for pairs, odd in segments:
             while pairs and not pairs[0][1] and "=" in pairs[0][0] \
                     and pairs[0][0].split("=", 1)[0].isidentifier():
@@ -314,7 +330,10 @@ def check_bash(tool_input, cwd, limit):
                 if UNSAFE & set(target) or target == "-" or here is None:
                     here = None
                 else:
-                    here = str(Path(here) / os.path.expanduser(target))
+                    # Bash's default cd -L resolves .. in the path text before following links
+                    here = os.path.normpath(os.path.join(here, os.path.expanduser(target)))
+                    if not os.path.isdir(here):
+                        here = None     # cd fails and the shell stays where it was
                 continue
             if program not in READERS:
                 continue
