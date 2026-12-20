@@ -78,3 +78,43 @@ def test_commands_that_share_their_first_60_characters_are_not_one_repeat(top_wa
         call("2", "t2", "Bash", prefix + "tests/b.py"), result("r2", "t2", "x" * 10),
     ])
     assert top_waste.analyse([str(path)])["repeats"] == []
+
+
+def read_call(uid, tool_id, file_path, **extra):
+    return {"type": "assistant", "uuid": uid,
+            "message": {"id": "m" + uid, "role": "assistant",
+                        "content": [{"type": "tool_use", "id": tool_id, "name": "Read",
+                                     "input": {"file_path": file_path, **extra}}]}}
+
+
+def test_unchanged_rereads_are_counted(top_waste, tmp_path):
+    path = write_jsonl(tmp_path / "s.jsonl", [
+        read_call("1", "t1", "/a.py"), result("r1", "t1", "A" * 50),
+        read_call("2", "t2", "/a.py"), result("r2", "t2", "A" * 50),              # unchanged: counted
+        read_call("3", "t3", "/a.py", offset=3), result("r3", "t3", "A" * 10),    # other arguments
+        read_call("4", "t4", "/a.py"), result("r4", "t4", "B" * 60),              # the file changed
+        read_call("5", "t5", "/a.py"), result("r5", "t5", "B" * 60),              # unchanged again
+        {"type": "system", "subtype": "compact_boundary", "uuid": "c"},
+        read_call("6", "t6", "/a.py"), result("r6", "t6", "B" * 60),              # after compaction
+        read_call("7", "t7", "/b.py"), {"type": "user", "uuid": "r7", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t7", "content": "err", "is_error": True}]}},
+        read_call("8", "t8", "/b.py"), {"type": "user", "uuid": "r8", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t8", "content": "err", "is_error": True}]}},
+    ])
+    data = top_waste.analyse([str(path)])
+    assert data["rereads"] == (2, 110)
+
+
+def test_rereads_are_per_transcript_file(top_waste, tmp_path):
+    one = write_jsonl(tmp_path / "a.jsonl", [read_call("1", "t1", "/a.py"), result("r1", "t1", "A")])
+    two = write_jsonl(tmp_path / "b.jsonl", [read_call("2", "t1", "/a.py"), result("r2", "t1", "A")])
+    assert top_waste.analyse([str(one), str(two)])["rereads"] == (0, 0)
+
+
+def test_report_shows_rereads(top_waste, tmp_path, capsys):
+    write_jsonl(tmp_path / "s.jsonl", [read_call("1", "t1", "/a.py"), result("r1", "t1", "A" * 40),
+                                        read_call("2", "t2", "/a.py"), result("r2", "t2", "A" * 40)])
+    assert top_waste.main([str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "unchanged re-reads" in out
+    assert "1 results, 40 characters, 50% of Read characters" in out
